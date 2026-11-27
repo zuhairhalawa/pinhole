@@ -7,5 +7,4 @@ data/cache/
 *.rl-wal
 .DS_Store
 node_modules/
-**/.cypherlite.lock
 **/.cypherlite.writer
