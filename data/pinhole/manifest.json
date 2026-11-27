@@ -1,0 +1,251 @@
+{
+  "format_version": 5,
+  "next_node_id": 89170,
+  "next_rel_id": 301529,
+  "checkpoint_lsn": 151,
+  "commit_ts": 151,
+  "node_parts": [
+    {
+      "path": "nodes/0-262144-e2eeaf5ede8e78c768201dd6f7277c98.parquet",
+      "id_lo": 0,
+      "id_hi": 262144,
+      "rows": 89170,
+      "bytes": 4145925
+    }
+  ],
+  "rel_parts": [
+    {
+      "path": "relationships/0-1000000-26ab27c09ef60011037848b605d5fc39.parquet",
+      "id_lo": 0,
+      "id_hi": 1000000,
+      "rows": 301529,
+      "bytes": 4857717
+    }
+  ],
+  "bytes_per_node": 48.07045306717506,
+  "bytes_per_rel": 16.682572867657697,
+  "codec": "parquet",
+  "indexes": [
+    {
+      "name": "action_name",
+      "label": "Action",
+      "property": "name#RANGE#action_name"
+    },
+    {
+      "name": "job_id",
+      "label": "Job",
+      "property": "id#RANGE#job_id"
+    },
+    {
+      "name": "publisher_name",
+      "label": "Publisher",
+      "property": "name#RANGE#publisher_name"
+    },
+    {
+      "name": "repo_name",
+      "label": "Repo",
+      "property": "name#RANGE#repo_name"
+    },
+    {
+      "name": "secret_id",
+      "label": "Secret",
+      "property": "id#RANGE#secret_id"
+    },
+    {
+      "name": "version_id",
+      "label": "Version",
+      "property": "id#RANGE#version_id"
+    },
+    {
+      "name": "workflow_id",
+      "label": "Workflow",
+      "property": "id#RANGE#workflow_id"
+    }
+  ],
+  "constraints": [
+    {
+      "name": "action_name",
+      "relationship": false,
+      "label": "Action",
+      "properties": [
+        "name"
+      ],
+      "kind": "unique",
+      "property_type": null
+    },
+    {
+      "name": "job_id",
+      "relationship": false,
+      "label": "Job",
+      "properties": [
+        "id"
+      ],
+      "kind": "unique",
+      "property_type": null
+    },
+    {
+      "name": "publisher_name",
+      "relationship": false,
+      "label": "Publisher",
+      "properties": [
+        "name"
+      ],
+      "kind": "unique",
+      "property_type": null
+    },
+    {
+      "name": "repo_name",
+      "relationship": false,
+      "label": "Repo",
+      "properties": [
+        "name"
+      ],
+      "kind": "unique",
+      "property_type": null
+    },
+    {
+      "name": "secret_id",
+      "relationship": false,
+      "label": "Secret",
+      "properties": [
+        "id"
+      ],
+      "kind": "unique",
+      "property_type": null
+    },
+    {
+      "name": "version_id",
+      "relationship": false,
+      "label": "Version",
+      "properties": [
+        "id"
+      ],
+      "kind": "unique",
+      "property_type": null
+    },
+    {
+      "name": "workflow_id",
+      "relationship": false,
+      "label": "Workflow",
+      "properties": [
+        "id"
+      ],
+      "kind": "unique",
+      "property_type": null
+    }
+  ],
+  "theater": {
+    "databases": {
+      "neo4j": [
+        25,
+        false
+      ],
+      "system": [
+        25,
+        false
+      ],
+      "system_ontologies": [
+        25,
+        false
+      ]
+    },
+    "index_details": {
+      "action_name": {
+        "kind": "Range",
+        "relationship": false,
+        "labels": [
+          "Action"
+        ],
+        "properties": [
+          "name"
+        ],
+        "with_properties": []
+      },
+      "job_id": {
+        "kind": "Range",
+        "relationship": false,
+        "labels": [
+          "Job"
+        ],
+        "properties": [
+          "id"
+        ],
+        "with_properties": []
+      },
+      "publisher_name": {
+        "kind": "Range",
+        "relationship": false,
+        "labels": [
+          "Publisher"
+        ],
+        "properties": [
+          "name"
+        ],
+        "with_properties": []
+      },
+      "repo_name": {
+        "kind": "Range",
+        "relationship": false,
+        "labels": [
+          "Repo"
+        ],
+        "properties": [
+          "name"
+        ],
+        "with_properties": []
+      },
+      "secret_id": {
+        "kind": "Range",
+        "relationship": false,
+        "labels": [
+          "Secret"
+        ],
+        "properties": [
+          "id"
+        ],
+        "with_properties": []
+      },
+      "version_id": {
+        "kind": "Range",
+        "relationship": false,
+        "labels": [
+          "Version"
+        ],
+        "properties": [
+          "id"
+        ],
+        "with_properties": []
+      },
+      "workflow_id": {
+        "kind": "Range",
+        "relationship": false,
+        "labels": [
+          "Workflow"
+        ],
+        "properties": [
+          "id"
+        ],
+        "with_properties": []
+      }
+    },
+    "index_options": {
+      "action_name": {},
+      "job_id": {},
+      "publisher_name": {},
+      "repo_name": {},
+      "secret_id": {},
+      "version_id": {},
+      "workflow_id": {}
+    },
+    "graph_types": {},
+    "current_graph_type": {
+      "node_types": [],
+      "edge_types": [],
+      "constraints": [],
+      "drop_constraint_names": []
+    },
+    "derived_constraints": {}
+  },
+  "query_engine": "in-memory",
+  "write_engine": "local"
+}

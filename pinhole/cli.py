@@ -6,6 +6,7 @@
   pinhole check OWNER/ACTION@REF       what one reference brings with it
   pinhole takeover OWNER/ACTION        who is reached if this action's tags are moved
   pinhole hubs                         nested moving references that reach the most repos
+  pinhole backtest                     replay the March 2025 tj-actions incident (offline)
   pinhole build                        rebuild the store from the snapshot (offline)
   pinhole collect                      take a new snapshot (needs a GitHub token)
 """
@@ -23,7 +24,7 @@ import relate
 from . import queries as Q
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_STORE = ROOT / "data" / "pinhole.rl"
+DEFAULT_STORE = ROOT / "data" / "pinhole"
 SNAPSHOTS = ROOT / "data" / "snapshot"
 
 
@@ -80,31 +81,47 @@ def summary_data(db) -> dict[str, Any]:
     f = Q.one(db, Q.FLAT_VS_GRAPH) or {}
     snap = Q.one(db, Q.SNAPSHOT) or {}
     return {"snapshot": snap, "repos": s, "jobs": j, "flat_vs_graph": f,
+            "exposed_by_kind": Q.one(db, Q.EXPOSED_BY_KIND) or {},
+            "exposed_by_owner": Q.one(db, Q.EXPOSED_BY_OWNER) or {},
             "counts": Q.rows(db, Q.COUNTS)}
 
 
 def cmd_summary(args) -> None:
     db = open_store(args.store)
     d = summary_data(db)
-    s, j, f = d["repos"], d["jobs"], d["flat_vs_graph"]
+    s, j, f, k = d["repos"], d["jobs"], d["flat_vs_graph"], d["exposed_by_kind"]
+    o = d["exposed_by_owner"]
     lines = [
         f"Snapshot {d['snapshot'].get('name')} (files as of {d['snapshot'].get('as_of')})",
         "",
-        f"Repositories that call at least one action:   {s['repos']}",
-        f"`uses:` lines in their workflows:              {s['uses']}",
-        f"  of those written with a moving tag/branch:   {s['moving_uses']} ({pct(s['moving_uses'], s['uses'])})",
+        f"Repositories that call at least one action:    {s['repos']}",
+        f"`uses:` lines in their workflow files:          {s['uses']}",
+        f"  written with a moving tag or branch:          {s['moving_uses']} ({pct(s['moving_uses'], s['uses'])})",
         "",
-        f"Repositories with every direct reference pinned: {s['fully_pinned_repos']}",
-        f"  that still run a moving reference deeper:      {s['pinned_but_exposed_repos']} "
-        f"({pct(s['pinned_but_exposed_repos'], s['fully_pinned_repos'])})   <- a flat check reports 0",
+        f"A. Repositories whose workflow files pin every reference: {s['workflows_pinned_repos']}",
+        f"   that still run a moving reference deeper:              {s['workflows_pinned_but_exposed_repos']} "
+        f"({pct(s['workflows_pinned_but_exposed_repos'], s['workflows_pinned_repos'])})",
         "",
-        f"Jobs with every direct reference pinned:         {j['fully_pinned_jobs']}",
-        f"  that still run a moving reference deeper:      {j['pinned_but_exposed_jobs']} "
-        f"({pct(j['pinned_but_exposed_jobs'], j['fully_pinned_jobs'])})",
-        f"  and can read a secret or write with the token: {j['pinned_but_exposed_privileged_jobs']}",
+        f"B. Repositories that pin everything in their own files:   {s['all_own_files_pinned_repos']}",
+        f"   (workflow files and their own local actions)",
+        f"   that still run a moving reference inside someone",
+        f"   else's pinned action:                                  {s['all_own_files_pinned_but_exposed_repos']} "
+        f"({pct(s['all_own_files_pinned_but_exposed_repos'], s['all_own_files_pinned_repos'])})"
+        f"   <- a check of their own files reports 0",
+        f"      through a moving action tag: {k['through_an_action_tag']}, through a moving container image tag: "
+        f"{k['through_a_container_image_tag']}, both: {k['through_both']}",
+        f"      moving code controlled by a different owner: {o['controlled_by_another_owner']}"
+        f"; by one that is also not GitHub itself: {o['controlled_by_another_owner_not_github']}",
         "",
-        f"(job, moving reference) pairs a flat check sees: {f['seen_by_flat_check']}",
-        f"pairs only the graph sees (2+ hops away):        {f['seen_only_by_graph']}   deepest: {f['deepest']} hops",
+        f"Jobs whose own `uses:` lines are all pinned:              {j['pinned_jobs']}",
+        f"   that still run a moving reference deeper:              {j['pinned_but_exposed_jobs']} "
+        f"({pct(j['pinned_but_exposed_jobs'], j['pinned_jobs'])})",
+        f"   inside someone else's action:                          {j['pinned_but_exposed_third_party_jobs']}",
+        f"   and the job can read a secret or write with its token: {j['pinned_but_exposed_third_party_privileged_jobs']}",
+        "",
+        f"(job, moving reference) links a flat check sees (1 hop):  {f['seen_by_flat_check']}",
+        f"links only the graph sees (2 or more hops):               {f['seen_only_by_graph']}"
+        f"   ({f['inside_third_party_actions']} inside someone else's action; deepest: {f['deepest']} hops)",
     ]
     emit(args, d, "\n".join(lines))
 
@@ -176,6 +193,7 @@ def cmd_scan(args) -> None:
         lines.append("HIDDEN: moving references you do not see in your own workflow files")
         for m in deep:
             flag = "  [job can read secrets or write]" if m["privileged"] else ""
+            flag += "" if m["third_party"] else "  [inside this repository's own action]"
             lines.append(f"  {m['workflow']}:{m['line']}  job `{m['job']}`{flag}")
             lines.append("      " + "  ->  ".join(short(p) for p in m["path"]) + f"   ({m['depth']} hops)")
         lines.append("")
@@ -272,7 +290,7 @@ def cmd_hubs(args) -> None:
         "publishers": Q.rows(db, Q.PUBLISHERS, {"limit": args.limit}),
     }
     text = "\n".join([
-        "Moving references inside other actions (one upstream pin clears every repo below):",
+        "Moving references inside other actions (one upstream pin removes that hidden path for the repos counted):",
         table(d["hidden_hubs"]), "",
         "Actions most often run by a moving reference, at any depth:",
         table(d["most_trusted_moving_actions"]), "",
@@ -282,9 +300,52 @@ def cmd_hubs(args) -> None:
     emit(args, d, text)
 
 
+def latest_snapshot() -> Path:
+    return sorted(p for p in SNAPSHOTS.iterdir() if p.is_dir())[-1]
+
+
+def cmd_backtest(args) -> None:
+    from . import backtest, build
+    snap = SNAPSHOTS / "2025-03-10"
+    store = Path(tempfile.mkdtemp(prefix="pinhole-")) / "2025-03-10.rl"
+    build.build(snap, store, quiet=True)
+    db = relate.connect(str(store), read_only=True)
+    d = backtest.run(db)
+    d["passed"] = backtest.passed(d)
+    if not d["chain"]:
+        emit(args, d, "The chain was NOT found.")
+        sys.exit(1)
+    w = d["downstream"]
+    labels = [
+        f"1. {backtest.START} is run by a moving tag in {backtest.MIDDLE}'s own CI",
+        f"2. {backtest.MIDDLE} is run by a moving tag in {backtest.TARGET}'s own CI",
+        f"3. {backtest.TARGET} is run by a moving tag in {backtest.FIRST_VICTIM}",
+    ]
+    lines = ["Backtest: workflow files as they were on 10 March 2025, before the attack.", "",
+             "Graph answer: " + "  ->  ".join(d["chain"]),
+             f"{backtest.TARGET}'s own workflow files name {backtest.START} "
+             f"{d['start_named_in_target_workflows']} times.", ""]
+    for label, link in zip(labels, d["links"]):
+        lines.append(label)
+        lines.append(f"   {link['repo']} @ {link['commit'][:7]} ({link['committed'][:10]})  "
+                     f"{link['workflow']}:{link['line']}  job `{link['job']}`  "
+                     f"secrets: {', '.join(link['secrets']) or 'none'}")
+        lines.append("   " + "  ->  ".join(short(x) for x in link["path"]))
+    lines += ["", f"Repositories in the sample that ran {backtest.TARGET} by a moving tag: {w['repos']} "
+                  f"({w['jobs']} jobs, {w['privileged_jobs']} with secrets or a write token).",
+              "",
+              "Limits: the repository list is the 2026 popularity list; the five repositories from incident",
+              "reports were added by hand; actions referenced by tag are read as the tag is today",
+              "(git keeps no tag history). The three links above do not depend on that.",
+              "", "PASS" if d["passed"] else "FAIL"]
+    emit(args, d, "\n".join(lines))
+    if not d["passed"]:
+        sys.exit(1)
+
+
 def cmd_build(args) -> None:
     from . import build
-    snap = SNAPSHOTS / args.snapshot if args.snapshot else sorted(p for p in SNAPSHOTS.iterdir() if p.is_dir())[-1]
+    snap = SNAPSHOTS / args.snapshot if args.snapshot else latest_snapshot()
     build.build(snap, args.store)
 
 
@@ -297,7 +358,7 @@ def cmd_collect(args) -> None:
 def cmd_export_web(args) -> None:
     """Write web/data/graph.json.gz and web/queries.json for the browser demo."""
     from . import build
-    snap = SNAPSHOTS / args.snapshot if args.snapshot else sorted(p for p in SNAPSHOTS.iterdir() if p.is_dir())[-1]
+    snap = SNAPSHOTS / args.snapshot if args.snapshot else latest_snapshot()
     web = ROOT / "web"
     size = build.export_web(snap, web / "data" / "graph.json.gz", args.max_repos)
     named = {k: v.strip() for k, v in vars(Q).items() if k.isupper() and isinstance(v, str)}
@@ -314,7 +375,7 @@ def cmd_query(args) -> None:
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="pinhole", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--store", type=Path, default=DEFAULT_STORE, help="path to the Relate store (.rl file)")
+    ap.add_argument("--store", type=Path, default=DEFAULT_STORE, help="path to the Relate store (a directory, or a .rl file)")
     ap.add_argument("--json", action="store_true", help="print JSON instead of text")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -328,6 +389,7 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("takeover"); p.add_argument("action"); p.add_argument("--limit", type=int, default=10)
     p.set_defaults(fn=cmd_takeover)
     p = sub.add_parser("hubs"); p.add_argument("--limit", type=int, default=10); p.set_defaults(fn=cmd_hubs)
+    sub.add_parser("backtest").set_defaults(fn=cmd_backtest)
     p = sub.add_parser("build"); p.add_argument("--snapshot"); p.set_defaults(fn=cmd_build)
     p = sub.add_parser("collect"); p.add_argument("--name", required=True)
     p.add_argument("--repos", type=int, default=3000); p.add_argument("--as-of")

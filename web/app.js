@@ -106,15 +106,17 @@ async function guard(out, fn) {
 // ------------------------------------------------------------------ views
 
 async function numbers() {
-  const [s, j, f] = await Promise.all([query(Q.SUMMARY), query(Q.JOB_SUMMARY), query(Q.FLAT_VS_GRAPH)]);
-  const r = s.rows[0], jr = j.rows[0], fr = f.rows[0];
+  const [s, j, f, k] = await Promise.all([query(Q.SUMMARY), query(Q.JOB_SUMMARY), query(Q.FLAT_VS_GRAPH), query(Q.EXPOSED_BY_KIND)]);
+  const own = (await query(Q.EXPOSED_BY_OWNER)).rows[0];
+  const r = s.rows[0], jr = j.rows[0], fr = f.rows[0], kr = k.rows[0];
   const card = (big, text, hot) => el("div", { class: `num${hot ? " hot" : ""}` }, el("b", {}, big), el("span", {}, text));
   $("numbers").replaceChildren(
-    card(num(r.repos), "repositories that call at least one action"),
-    card(pct(r.moving_uses, r.uses), `of ${num(r.uses)} “uses:” lines point at a moving tag or branch`),
-    card(pct(r.pinned_but_exposed_repos, r.fully_pinned_repos),
-      `of the ${num(r.fully_pinned_repos)} repositories that pin every direct reference still run moving code deeper. A flat file check reports 0.`, true),
-    card(num(fr.seen_only_by_graph), `job-to-moving-reference links are 2 or more hops away (deepest: ${fr.deepest}). ${num(jr.pinned_but_exposed_privileged_jobs)} fully pinned jobs with secrets or a write token are among them.`, true));
+    card(num(r.repos), `repositories, ${num(r.uses)} “uses:” lines. ${pct(r.moving_uses, r.uses)} of the lines point at a moving tag or branch.`),
+    card(pct(r.all_own_files_pinned_but_exposed_repos, r.all_own_files_pinned_repos),
+      `of the ${num(r.all_own_files_pinned_repos)} repositories that pin everything in their own files still run a moving reference inside someone else's pinned action (${num(r.all_own_files_pinned_but_exposed_repos)} repositories). A check of their own files reports 0.`, true),
+    card(`${num(kr.through_an_action_tag)} + ${num(kr.through_a_container_image_tag)}`,
+      `of those run a moving action tag, and a moving container image tag (${num(kr.through_both)} run both). In ${num(own.controlled_by_another_owner)} the code belongs to a different owner (${num(own.controlled_by_another_owner_not_github)} without counting GitHub's own).`),
+    card(num(fr.seen_only_by_graph), `job-to-moving-reference links are 2 or more hops away (deepest: ${fr.deepest}). ${num(jr.pinned_but_exposed_third_party_privileged_jobs)} fully pinned jobs with secrets or a write token run one inside someone else's action.`, true));
 }
 
 function scan(repo) {
@@ -135,6 +137,7 @@ function scan(repo) {
       for (const m of deep.slice(0, 40)) {
         out.push(el("div", { class: "card" },
           el("div", { class: "where" }, `${m.workflow}:${m.line}`, m.privileged ? el("span", { class: "badge" }, "can read secrets or write") : null,
+            m.third_party ? null : el("span", { class: "badge" }, "inside this repository's own action"),
             ` · ${m.depth} hops`),
           pathView(m.job, m.path)));
       }
@@ -196,7 +199,7 @@ function hubs() {
     const [h, t, pub] = await Promise.all([query(Q.HIDDEN_HUBS, p), query(Q.MOST_TRUSTED, p), query(Q.PUBLISHERS, p)]);
     return [
       el("h2", {}, "Moving references inside other actions"),
-      el("p", { class: "muted" }, "One pin by the maintainer of the left-hand action clears every repository below it."),
+      el("p", { class: "muted" }, "If the maintainer of the left-hand action pins this one line, that hidden path is gone for the repositories counted."),
       table(h.rows, null, ["jobs", "repos"]), showQuery("HIDDEN_HUBS", p),
       el("h2", {}, "Actions most often run by a moving reference, at any depth"),
       table(t.rows, null, ["repos", "jobs", "privileged_jobs"]), showQuery("MOST_TRUSTED", p),
@@ -226,7 +229,12 @@ function cypher() {
 async function start() {
   $("main").hidden = false;
   await numbers();
-  const hidden = await query("MATCH (r:Repo) WHERE r.deep_moving > 0 RETURN r.name AS name ORDER BY r.direct_moving = 0 DESC, r.stars DESC LIMIT 8");
+  // Start with repositories whose hidden moving code belongs to someone other than them or GitHub.
+  const hidden = await query(`
+    MATCH (p:Publisher)-[:OWNS]->(r:Repo) WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.third_deep > 0
+    MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job {privileged: true})-[:RUNS_MOVING {third_party: true}]->(v:Version)
+    WHERE v.owner <> toLower(p.name) AND NOT v.owner IN ['actions', 'github']
+    RETURN DISTINCT r.name AS name, r.stars AS stars ORDER BY stars DESC LIMIT 8`);
   chips($("scan-chips"), hidden.rows.map((r) => r.name), scan);
   const all = await query("MATCH (r:Repo) WHERE r.uses_count > 0 RETURN r.name AS name ORDER BY r.stars DESC");
   $("repo-list").replaceChildren(...all.rows.map((r) => el("option", { value: r.name })));

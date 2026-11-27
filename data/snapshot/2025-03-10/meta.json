@@ -1,0 +1,16 @@
+{
+  "name": "2025-03-10",
+  "as_of": "2025-03-10",
+  "collected_at": "2026-11-27T16:28:43Z",
+  "requested_repos": 3000,
+  "extra_repos": [
+    "tj-actions/changed-files",
+    "tj-actions/eslint-changed-files",
+    "reviewdog/action-setup",
+    "reviewdog/reviewdog",
+    "coinbase/agentkit"
+  ],
+  "repos_with_workflows": 1605,
+  "action_versions": 5241,
+  "source": "GitHub REST search + GraphQL API, public repositories only"
+}

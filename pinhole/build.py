@@ -10,8 +10,10 @@ Graph model (see docs/MODEL.md):
 
 Derived by Cypher after loading (conclusions stored as relationships):
 
-  (Job)-[:RUNS_MOVING {depth}]->(Version)   the job runs this moving reference,
-                                            `depth` hops away (1 = written in the workflow)
+  (Job)-[:RUNS_MOVING {depth, third_party}]->(Version)
+                                            the job runs this moving reference, `depth` hops
+                                            away (1 = written in the workflow). third_party:
+                                            it sits inside someone else's action
   (Action)-[:CAN_REACH {jobs}]->(Action)    a moving version of the first action runs in a
                                             privileged job of the repo that hosts the second
 """
@@ -51,12 +53,21 @@ DERIVE = [
     MERGE (j)-[r:RUNS_MOVING]->(m)
     ON CREATE SET r.depth = depth
     """,
-    # 2. A job is privileged when it reads a secret or its token may write.
+    # 2. Is the moving reference inside someone else's action (third party), or only
+    #    inside the repository's own local actions and reusable workflows?
+    "MATCH (:Job)-[r:RUNS_MOVING]->() WHERE r.depth > 1 SET r.third_party = false",
+    """
+    MATCH (j:Job)-[:USES]->+(:Version {local: false})-[:USES]->(m:Version {pinned: false})
+    WITH DISTINCT j, m
+    MATCH (j)-[r:RUNS_MOVING]->(m) WHERE r.depth > 1
+    SET r.third_party = true
+    """,
+    # 3. A job is privileged when it reads a secret or its token may write.
     """
     MATCH (j:Job)
     SET j.privileged = (j.secret_count > 0 OR j.inherits_secrets OR j.token <> 'read')
     """,
-    # 3. Action a can reach action b: a moving version of a runs in a privileged
+    # 4. Action a can reach action b: a moving version of a runs in a privileged
     #    job of the repository that hosts b.
     """
     MATCH (a:Action)<-[:VERSION_OF]-(:Version)<-[:RUNS_MOVING]-(j:Job {privileged: true})
@@ -66,18 +77,24 @@ DERIVE = [
     WITH a, b, count(DISTINCT j) AS jobs
     MERGE (a)-[c:CAN_REACH]->(b) SET c.jobs = jobs
     """,
-    # 4. Per-job and per-repo summary flags used by the headline numbers.
+    # 5. Per-job and per-repo counters used by the headline numbers.
+    #    direct_moving: moving `uses:` lines in the workflow file (what a flat check sees)
+    #    own_deep:      moving references inside the repository's own local actions
+    #    third_deep:    moving references inside someone else's action
     """
     MATCH (j:Job)
-    SET j.direct_moving = COUNT { (j)-[:RUNS_MOVING {depth: 1}]->() },
-        j.deep_moving = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 },
-        j.uses_count = COUNT { (j)-[:USES]->() }
+    SET j.uses_count = COUNT { (j)-[:USES]->() },
+        j.direct_moving = COUNT { (j)-[:USES]->(:Version {pinned: false}) },
+        j.own_deep = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 AND NOT r.third_party },
+        j.third_deep = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 AND r.third_party }
     """,
     """
     MATCH (r:Repo)
     OPTIONAL MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)
-    WITH r, sum(j.uses_count) AS uses, sum(j.direct_moving) AS direct, sum(j.deep_moving) AS deep
-    SET r.uses_count = uses, r.direct_moving = direct, r.deep_moving = deep
+    WITH r, sum(j.uses_count) AS uses, sum(j.direct_moving) AS direct, sum(j.own_deep) AS own,
+         sum(j.third_deep) AS third
+    SET r.uses_count = uses, r.direct_moving = direct, r.own_deep = own, r.third_deep = third,
+        r.deep_moving = own + third
     """,
 ]
 
@@ -95,6 +112,16 @@ def _batches(rows: list, size: int = BATCH) -> Iterable[list]:
 def _load(db, query: str, rows: list[dict[str, Any]]) -> None:
     if rows:
         db.execute(query, {"rows": rows})
+
+
+def image_owner(name: str) -> str:
+    """Who can move a container image tag: the namespace of the image."""
+    parts = name.removeprefix("docker://").split("/")
+    if len(parts) >= 3:                      # registry/namespace/image
+        return parts[1]
+    if len(parts) == 2:                      # namespace/image, or registry/image
+        return parts[1] if "." in parts[0] else parts[0]
+    return "library"                         # an official Docker Hub image
 
 
 def _token(writes: list[str] | None) -> str:
@@ -191,6 +218,8 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
                                     "line": use["line"], "raw": use["raw"]})
 
     version_rows = sorted(versions.values(), key=lambda v: v["id"])
+    for v in version_rows:
+        v["owner"] = (v["publisher"] or image_owner(v["name"])).lower()
     action_rows: dict[str, dict[str, Any]] = {}
     for v in version_rows:
         action_rows.setdefault(v["name"], {"name": v["name"], "kind": v["kind"], "runtime": v["runtime"],
@@ -241,7 +270,8 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
         UNWIND $rows AS row
         MATCH (a:Action {name: row.name})
         CREATE (:Version {id: row.id, name: row.name, ref: row.ref, pinned: row.pinned, runtime: row.runtime,
-                          kind: row.kind, found: row.found, local: row.local, resolved: row.resolved})
+                          kind: row.kind, found: row.found, local: row.local, resolved: row.resolved,
+                          owner: row.owner})
                -[:VERSION_OF]->(a)
     """, version_rows)
     _load(db, """

@@ -86,9 +86,11 @@ def test_direct_moving_reference_has_depth_one(db):
 def test_summary_counts_pinned_but_exposed(db):
     jobs = Q.one(db, Q.JOB_SUMMARY)
     assert jobs["jobs"] == 3
-    assert jobs["fully_pinned_jobs"] == 1 and jobs["pinned_but_exposed_jobs"] == 1
+    assert jobs["pinned_jobs"] == 1 and jobs["pinned_but_exposed_third_party_jobs"] == 1
     flat = Q.one(db, Q.FLAT_VS_GRAPH)
-    assert flat == {"seen_by_flat_check": 2, "seen_only_by_graph": 1, "deepest": 2}
+    assert flat == {"seen_by_flat_check": 2, "seen_only_by_graph": 1, "inside_third_party_actions": 1, "deepest": 2}
+    repos = Q.one(db, Q.SUMMARY)
+    assert repos["workflows_pinned_repos"] == 0  # app/web has a moving lint action, tool/fetch a moving base
 
 
 def test_scan_returns_the_proof_path(db):
@@ -119,3 +121,13 @@ def test_can_reach_and_cascade(db):
 def test_store_refuses_writes_when_read_only(db):
     with pytest.raises(Exception):
         db.execute("CREATE (:Nope)")
+
+
+def test_owner_of_hidden_code_is_counted(db):
+    assert Q.one(db, "MATCH (v:Version {id: 'tool/fetch@v1'}) RETURN v.owner AS o") == {"o": "tool"}
+
+
+def test_image_owner():
+    assert build.image_owner("docker://ghcr.io/ossf/scorecard-action") == "ossf"
+    assert build.image_owner("docker://mikefarah/yq") == "mikefarah"
+    assert build.image_owner("docker://alpine") == "library"

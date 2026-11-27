@@ -1,0 +1,19 @@
+{
+  "name": "2026-11-27",
+  "as_of": "now",
+  "collected_at": "2026-11-27T15:57:25Z",
+  "requested_repos": 3000,
+  "extra_repos": [
+    "relatedb/relate",
+    "neo4j/neo4j",
+    "neo4j/neo4j-python-driver",
+    "neo4j/neo4j-javascript-driver",
+    "neo4j-labs/llm-graph-builder",
+    "neo4j/neo4j-graphrag-python",
+    "neo4j/graph-data-science",
+    "neo4j/mcp"
+  ],
+  "repos_with_workflows": 2020,
+  "action_versions": 8875,
+  "source": "GitHub REST search + GraphQL API, public repositories only"
+}
