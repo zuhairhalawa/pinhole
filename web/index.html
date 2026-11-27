@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pinhole: the moving code behind pinned GitHub Actions</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%2315171c' stroke='%23e8e6e1' stroke-width='2'/%3E%3Ccircle cx='8' cy='8' r='2.2' fill='%23f08a5d'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -35,7 +36,7 @@
         <datalist id="repo-list"></datalist>
         <button type="submit">Scan</button>
       </div>
-      <p class="hint">Try one of these. Each pins everything in its own files, and still runs moving code inside someone else's action:</p>
+      <p class="hint">Try one of these. Each pins everything in its own files, and still runs moving code named in another repository's action:</p>
       <div class="chips" id="scan-chips"></div>
     </form>
     <div id="scan-out"></div>
@@ -49,6 +50,7 @@
         <datalist id="action-list"></datalist>
         <button type="submit">Trace</button>
       </div>
+      <p class="hint">Try one of these. Many jobs run them only through another action:</p>
       <div class="chips" id="takeover-chips"></div>
     </form>
     <div id="takeover-out"></div>

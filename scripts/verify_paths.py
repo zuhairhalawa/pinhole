@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Check random proof paths against GitHub, without using Pinhole's parser.
+"""Spot-check random proof paths against GitHub, without using Pinhole's parser.
 
 For each sampled (job, hidden moving reference) pair, take the shortest path from
 the graph. For every hop, download the file that should contain it from
-raw.githubusercontent.com and check that the recorded line really holds that
-`uses:` (or `image:`) text.
+raw.githubusercontent.com and check that the exact recorded line holds that
+exact reference.
 
-    python scripts/verify_paths.py --samples 100 --seed 1
+This shows that reported paths exist. It does not measure what the parser misses.
+
+    python scripts/verify_paths.py --samples 400 --seed 1
 """
 import argparse
 import random
@@ -21,7 +23,7 @@ import relate
 from pinhole import cli
 
 PATHS = """
-MATCH (j:Job)-[:RUNS_MOVING {third_party: true}]->(m:Version)
+MATCH (j:Job)-[:RUNS_MOVING {in_other_files: true}]->(m:Version)
 RETURN j.id AS job, m.id AS moving ORDER BY job, moving
 """
 
@@ -60,13 +62,12 @@ def files_of(version):
 
 
 def line_has(lines, number, raw) -> bool:
-    # `line` is where the step or job mapping starts; the text is at or just below it.
-    block = lines[max(number - 1, 0): number + 60]
-    if any(raw in line for line in block):
-        return True
-    # YAML aliases: `uses: *name` repeats the value defined as `&name value`.
-    anchors = {m.group(1) for line in lines if raw in line for m in re.finditer(r"&([\w-]+)", line)}
-    return any(re.search(rf"\*{re.escape(a)}(?![\w-])", line) for a in anchors for line in block)
+    """The exact recorded line must hold the exact reference: `x/y@v4` does not
+    match `x/y@v4.2.2`."""
+    if not 1 <= number <= len(lines):
+        return False
+    return re.search(rf"(?<![\w./@:-]){re.escape(raw)}(?![\w./@:-])", lines[number - 1].replace("docker://", " ")
+                     if not raw.startswith("docker://") else lines[number - 1]) is not None
 
 
 def check(proof) -> list[str]:
@@ -95,7 +96,7 @@ def check(proof) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--samples", type=int, default=100)
+    ap.add_argument("--samples", type=int, default=400)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--store", default=str(cli.DEFAULT_STORE))
     args = ap.parse_args()

@@ -37,6 +37,8 @@ def check_action(uses: str) -> dict:
     Returns whether the reference is pinned to a commit, and every moving
     reference (tag or branch) it runs through nested actions, with the path.
     `known: false` means the reference is not in the snapshot: say so, do not guess.
+    `complete: false` means some of it could not be read (see `unread`): an empty
+    list then does NOT mean there is no moving reference.
     """
     return cli.check_data(db(), uses)
 
@@ -47,7 +49,8 @@ def scan_repo(repo: str) -> dict:
 
     Each row has the workflow, job, line, depth and the path that proves it.
     `fix_yourself` gives the exact pinned line to write. `fix_upstream` lists
-    moving references that sit inside someone else's action.
+    moving references named in another repository's file. A non-empty `unread`
+    list means the scan is incomplete.
     """
     return cli.scan_data(db(), repo)
 

@@ -1,7 +1,7 @@
 {
   "name": "2025-03-10",
   "as_of": "2025-03-10",
-  "collected_at": "2026-11-27T16:28:43Z",
+  "collected_at": "2026-11-27T20:10:28Z",
   "requested_repos": 3000,
   "extra_repos": [
     "tj-actions/changed-files",
@@ -10,7 +10,13 @@
     "reviewdog/reviewdog",
     "coinbase/agentkit"
   ],
-  "repos_with_workflows": 1605,
-  "action_versions": 5241,
+  "listed_repos": 3000,
+  "min_stars_listed": 16296,
+  "star_ranges": [],
+  "repos_list_from": "2026-11-27",
+  "repos_with_workflows": 1808,
+  "workflow_files": 12578,
+  "workflow_files_not_readable": 11,
+  "action_versions": 6273,
   "source": "GitHub REST search + GraphQL API, public repositories only"
 }

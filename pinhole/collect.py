@@ -13,6 +13,7 @@ the store offline, without a token.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import subprocess
@@ -45,11 +46,31 @@ def token() -> str:
 
 
 class Client:
-    def __init__(self) -> None:
+    def __init__(self, cache: Path | None = None) -> None:
         self.tok = token()
         self.calls = 0
+        self.cache = cache
 
     def _request(self, url: str, body: bytes | None = None) -> Any:
+        """One API request. With a cache folder, whole answers are kept and reused."""
+        kept = None
+        if self.cache:
+            kept = self.cache / (hashlib.sha256(url.encode() + (body or b"")).hexdigest() + ".json.gz")
+            if kept.exists():
+                with gzip.open(kept, "rt", encoding="utf-8") as fh:
+                    return json.load(fh)
+        out = self._send(url, body)
+        pause = 7.0 if "/search/" in url else 1.0 if body else 0.0
+        time.sleep(pause)  # stay far below GitHub's limits
+        whole = not (isinstance(out, dict) and (out.get("incomplete_results") or any(
+            e.get("type") not in ("NOT_FOUND", "FORBIDDEN") for e in out.get("errors") or [])))
+        if kept and whole:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            with gzip.open(kept, "wt", encoding="utf-8") as fh:
+                json.dump(out, fh)
+        return out
+
+    def _send(self, url: str, body: bytes | None = None) -> Any:
         headers = {
             "Authorization": f"Bearer {self.tok}",
             "Accept": "application/vnd.github+json",
@@ -84,7 +105,6 @@ class Client:
         body = json.dumps({"query": query}).encode()
         errors: list[dict[str, Any]] = []
         for attempt in range(5):
-            time.sleep(1.0)  # be polite: one GraphQL request a second at most
             out = self._request(API + "/graphql", body)
             errors = [e for e in out.get("errors") or [] if e.get("type") not in ("NOT_FOUND", "FORBIDDEN")]
             if not errors and out.get("data") is not None:
@@ -112,7 +132,6 @@ def _search(client: Client, query: str, page: int) -> dict[str, Any]:
     data: dict[str, Any] = {}
     for attempt in range(6):
         data = client.rest(f"/search/repositories?q={q}&sort=stars&order=desc&per_page=100&page={page}")
-        time.sleep(7)  # stay far below the search limit of 30 requests a minute
         expected = min(100, max(0, min(data.get("total_count", 0), 1000) - 100 * (page - 1)))
         if not data.get("incomplete_results") and len(data.get("items", [])) >= expected - 2:
             return data
@@ -220,10 +239,11 @@ def fetch_workflows(client: Client, repos: list[dict[str, Any]]) -> None:
             for e in entries:
                 if e.get("type") != "blob" or not e["name"].endswith((".yml", ".yaml")):
                     continue
-                text = (e.get("object") or {}).get("text")
-                if not text:
-                    continue
-                facts = parse.parse_workflow(text)
+                blob = e.get("object") or {}
+                text = blob.get("text")
+                facts = parse.parse_workflow(text) if text and not blob.get("isTruncated") else None
+                if not facts:
+                    r["unreadable"] = r.get("unreadable", 0) + 1
                 if facts:
                     facts["path"] = f".github/workflows/{e['name']}"
                     workflows.append(facts)
@@ -251,7 +271,7 @@ def _record(it: dict[str, Any], resolved: str | None, texts: list[tuple[str, str
         "ref": it["ref"], "pinned": it["pinned"], "local": it.get("local", False),
         "kind": "reusable" if it["reusable"] else "action",
         "resolved": resolved,
-        "found": False, "runtime": "unknown", "uses": [], "secrets": [],
+        "found": False, "runtime": "unknown", "uses": [], "secrets": [], "unresolved": 0,
     }
     for expr, text in texts:
         if not text:
@@ -266,6 +286,7 @@ def _record(it: dict[str, Any], resolved: str | None, texts: list[tuple[str, str
                 for job in facts["jobs"]:
                     uses.extend(job["uses"])
                     secrets.update(job["secrets"])
+                    rec["unresolved"] += job["unresolved"]
                 rec.update(found=True, runtime="workflow", uses=uses, secrets=sorted(secrets))
         else:
             facts = parse.parse_action(text)
@@ -314,8 +335,10 @@ def _item_for(use: dict[str, Any], host_repo: str, host_ref: str, remote: bool) 
         return {"key": use["key"], "name": use["name"], "repo": use["repo"], "path": use["path"],
                 "ref": use["ref"], "pinned": use["pinned"], "reusable": use["kind"] == "reusable"}
     if use["kind"] == "local":
-        # Inside a remote action, "./x" points at the caller's workspace, which we
-        # cannot know. A job-level "./.github/workflows/x.yml" does stay in the same repo.
+        # "./x" points at the checked-out workspace. In a file of the scanned
+        # repository itself that is the repository. In another repository's file it
+        # depends on the caller, so we cannot know it. A job-level
+        # "./.github/workflows/x.yml" always stays in the same repository.
         if remote and not (use["reusable"] and use.get("step") == 0):
             return None
         name = f"{host_repo}/{use['path']}" if use["path"] else host_repo
@@ -326,46 +349,10 @@ def _item_for(use: dict[str, Any], host_repo: str, host_ref: str, remote: bool) 
     return None  # docker images are leaves
 
 
-def local_repo(root: Path, name: str) -> dict[str, Any]:
-    """Workflow facts of a folder on disk (your own checkout)."""
-    workflows = []
-    wf_dir = root / ".github" / "workflows"
-    for path in sorted(wf_dir.glob("*.y*ml")) if wf_dir.is_dir() else []:
-        facts = parse.parse_workflow(path.read_text(encoding="utf-8", errors="replace"))
-        if facts:
-            facts["path"] = f".github/workflows/{path.name}"
-            workflows.append(facts)
-    return {"repo": name if "/" in name else f"local/{name}", "stars": 0, "oid": LOCAL_REF,
-            "committed": None, "workflows": workflows}
-
-
-def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root: Path,
-            repos_from: Path | None = None, local_root: Path | None = None,
-            local_name: str | None = None) -> Path:
-    """Take one snapshot. `repos_from` reuses the repository list of an earlier
-    snapshot (its repo-list.json) instead of asking the search API again."""
-    client = Client()
-    print(f"collecting snapshot '{name}' (repos={count}, as_of={as_of or 'now'})", file=sys.stderr)
-    bands: list[dict[str, Any]] = []
-    if repos_from:
-        repos = json.loads((repos_from / "repo-list.json").read_text())[:count or None]
-    elif count:
-        repos, bands = top_repos(client, count)
-    else:
-        repos = []
-    repo_list = [{"repo": r["repo"], "stars": r["stars"]} for r in repos]
-    if local_root:
-        repos.append(local_repo(local_root, local_name or local_root.resolve().name))
-    known = {r["repo"].lower() for r in repos}
-    for full in extra:
-        if full.lower() not in known:
-            repos.append({"repo": full, "stars": 0, "extra": True})
-    remote = [r for r in repos if r.get("oid") != LOCAL_REF]
-    resolve_commits(client, remote, as_of)
-    fetch_workflows(client, remote)
-    repos = [r for r in repos if r.get("workflows")]
-    print(f"  {len(repos)} repos have workflow files", file=sys.stderr)
-
+def follow_actions(client: Client | None, repos: list[dict[str, Any]],
+                   local_root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read every action and reusable workflow the repositories call, and what
+    those call, until nothing new is found (or MAX_DEPTH)."""
     actions: dict[str, dict[str, Any]] = {}
     frontier: dict[str, dict[str, Any]] = {}
     for r in repos:
@@ -384,10 +371,58 @@ def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root
         nxt: dict[str, dict[str, Any]] = {}
         for rec in got.values():
             for use in rec["uses"]:
-                it = _item_for(use, rec["repo"], rec["ref"], remote=True)
-                if it and it["key"] not in actions:
+                it = _item_for(use, rec["repo"], rec["ref"], remote=not rec["local"])
+                if it is None:
+                    if use["kind"] in ("local", "dynamic"):
+                        rec["unresolved"] += 1
+                elif it["key"] not in actions:
                     nxt.setdefault(it["key"], it)
-        frontier = nxt
+        frontier = {k: v for k, v in nxt.items() if k not in actions}
+    return actions
+
+
+def local_repo(root: Path, name: str) -> dict[str, Any]:
+    """Workflow facts of a folder on disk (your own checkout)."""
+    workflows = []
+    wf_dir = root / ".github" / "workflows"
+    for path in sorted(wf_dir.glob("*.y*ml")) if wf_dir.is_dir() else []:
+        facts = parse.parse_workflow(path.read_text(encoding="utf-8", errors="replace"))
+        if facts:
+            facts["path"] = f".github/workflows/{path.name}"
+            workflows.append(facts)
+    return {"repo": name if "/" in name else f"local/{name}", "stars": 0, "oid": LOCAL_REF,
+            "committed": None, "workflows": workflows}
+
+
+def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root: Path,
+            repos_from: Path | None = None, local_root: Path | None = None,
+            local_name: str | None = None, cache: Path | None = None) -> Path:
+    """Take one snapshot. `repos_from` reuses the repository list of an earlier
+    snapshot (its repo-list.json) instead of asking the search API again."""
+    client = Client(cache)
+    print(f"collecting snapshot '{name}' (repos={count}, as_of={as_of or 'now'})", file=sys.stderr)
+    bands: list[dict[str, Any]] = []
+    if repos_from:
+        repos = json.loads((repos_from / "repo-list.json").read_text())[:count or None]
+    elif count:
+        repos, bands = top_repos(client, count)
+    else:
+        repos = []
+    repo_list = [{"repo": r["repo"], "stars": r["stars"]} for r in repos]
+    if local_root:
+        repos.append(local_repo(local_root, local_name or local_root.resolve().name))
+    known = {r["repo"].lower() for r in repos}
+    for full in extra:
+        if full.lower() not in known:
+            repos.append({"repo": full, "stars": 0, "extra": True})
+    remote = [r for r in repos if r.get("oid") != LOCAL_REF]
+    resolve_commits(client, remote, as_of)
+    fetch_workflows(client, remote)
+    unreadable = sum(r.get("unreadable", 0) for r in repos)
+    repos = [r for r in repos if r.get("workflows")]
+    print(f"  {len(repos)} repos have workflow files", file=sys.stderr)
+
+    actions = follow_actions(client, repos, local_root)
 
     out = out_root / name
     out.mkdir(parents=True, exist_ok=True)
@@ -408,6 +443,8 @@ def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root
         "star_ranges": bands,
         "repos_list_from": repos_from.name if repos_from else None,
         "repos_with_workflows": len(repos),
+        "workflow_files": sum(len(r["workflows"]) for r in repos),
+        "workflow_files_not_readable": unreadable,
         "action_versions": len(actions),
         "source": "GitHub REST search + GraphQL API, public repositories only",
     }

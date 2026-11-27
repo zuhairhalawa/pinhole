@@ -6,13 +6,17 @@ and return small dicts, so they are easy to test.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Iterator
 
 import yaml
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
-SECRET_RE = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)")
+EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+# `secrets.NAME` or `secrets['NAME']`, not `steps.secrets.x` or a file called `.secrets.x`
+SECRET_RE = re.compile(r"(?<![\w.\-])secrets(?:\.([A-Za-z_]\w*)|\[\s*['\"]([A-Za-z_]\w*)['\"]\s*\])")
+ALL_SECRETS_RE = re.compile(r"toJSON\(\s*secrets\s*\)", re.I)
+META = ("__line__", "__lines__")  # line numbers added by the loader
 # owner/repo[/path]@ref
 USES_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)((?:/[^@]+)?)@(.+)$")
 
@@ -23,12 +27,16 @@ WRITE_SCOPES = (
 
 
 class _LineLoader(yaml.SafeLoader):
-    """SafeLoader that remembers the line of every mapping."""
+    """SafeLoader that remembers the line of every mapping and of every value."""
 
 
 def _construct_mapping(loader: _LineLoader, node: yaml.MappingNode, deep: bool = False):
     mapping = yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
     mapping["__line__"] = node.start_mark.line + 1
+    # The line where each value is written. For a YAML alias this is the line of
+    # the anchor, which is where the text really is.
+    mapping["__lines__"] = {k.value: v.start_mark.line + 1 for k, v in node.value
+                            if isinstance(k, yaml.ScalarNode)}
     return mapping
 
 
@@ -66,11 +74,16 @@ def classify_uses(uses: str) -> dict[str, Any] | None:
     if not uses:
         return None
     if uses.startswith("docker://"):
+        name, _, digest = uses[len("docker://"):].partition("@")
+        last = name.rsplit("/", 1)[-1]           # a registry port is not a tag
+        tag = last.split(":", 1)[1] if ":" in last else ""
+        if tag:
+            name = name[: -len(tag) - 1]
         return {
             "kind": "docker",
             "key": uses,
-            "name": uses[len("docker://"):].split("@")[0].rsplit(":", 1)[0],
-            "ref": uses.split("@", 1)[1] if "@" in uses else (uses.rsplit(":", 1)[1] if ":" in uses[9:] else "latest"),
+            "name": name,
+            "ref": digest or tag or "latest",
             "pinned": bool(DIGEST_RE.search(uses)),
         }
     if uses.startswith("./") or uses.startswith(".\\") or uses == ".":
@@ -95,18 +108,63 @@ def classify_uses(uses: str) -> dict[str, Any] | None:
     }
 
 
-def _strip(obj: Any) -> Any:
+def _line_of(mapping: dict, key: str) -> int:
+    return mapping.get("__lines__", {}).get(key, mapping.get("__line__", 0))
+
+
+def _expressions(obj: Any, key: str = "") -> Iterator[str]:
+    """Every expression under obj: the inside of ${{ }}, and whole `if:` values."""
     if isinstance(obj, dict):
-        return {k: _strip(v) for k, v in obj.items() if k != "__line__"}
-    if isinstance(obj, list):
-        return [_strip(v) for v in obj]
-    return obj
+        for k, v in obj.items():
+            if k not in META:
+                yield from _expressions(v, str(k))
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _expressions(v, key)
+    elif isinstance(obj, str):
+        found = EXPR_RE.findall(obj)
+        yield from found
+        if key == "if" and not found:
+            yield obj
 
 
-def _secrets_in(obj: Any) -> list[str]:
-    text = yaml.safe_dump(_strip(obj), default_flow_style=False) if obj is not None else ""
-    found = set(SECRET_RE.findall(text))
-    return sorted(found)
+def _secrets_in(obj: Any) -> tuple[set[str], bool]:
+    """Secret names read under obj, and whether it reads the whole secrets set.
+    GITHUB_TOKEN is left out: what it may do is set by `permissions`."""
+    names: set[str] = set()
+    everything = False
+    for expr in _expressions(obj):
+        everything = everything or bool(ALL_SECRETS_RE.search(expr))
+        names.update(a or b for a, b in SECRET_RE.findall(expr))
+    return {n for n in names if n.upper() != "GITHUB_TOKEN"}, everything
+
+
+def _image_use(value: Any, line: int, via: str) -> dict[str, Any] | None:
+    """A `container:` or `services:` image. It runs code just like an action does."""
+    image = str(value or "").strip()
+    if not image:
+        return None
+    if "${{" in image:
+        return {"kind": "dynamic"}  # chosen while the job runs; we cannot know it
+    c = classify_uses("docker://" + image.removeprefix("docker://"))
+    if c:
+        c.update(step=0, line=line, raw=image, via=via)
+    return c
+
+
+def _images_of_job(job: dict) -> list[dict[str, Any]]:
+    found = []
+    container = job.get("container")
+    if isinstance(container, str):
+        found.append(_image_use(container, _line_of(job, "container"), "container"))
+    elif isinstance(container, dict):
+        found.append(_image_use(container.get("image"), _line_of(container, "image"), "container"))
+    services = job.get("services")
+    if isinstance(services, dict):
+        for name, svc in services.items():
+            if name not in META and isinstance(svc, dict):
+                found.append(_image_use(svc.get("image"), _line_of(svc, "image"), "service"))
+    return [f for f in found if f]
 
 
 def _token_writes(perms: Any) -> list[str] | None:
@@ -118,7 +176,7 @@ def _token_writes(perms: Any) -> list[str] | None:
             return ["all"]
         return []  # read-all or {}
     if isinstance(perms, dict):
-        return sorted(k for k, v in perms.items() if k != "__line__" and v == "write")
+        return sorted(k for k, v in perms.items() if k not in META and v == "write")
     return None
 
 
@@ -128,7 +186,7 @@ def _triggers(on: Any) -> list[str]:
     if isinstance(on, list):
         return sorted(str(x) for x in on)
     if isinstance(on, dict):
-        return sorted(str(k) for k in on if k != "__line__")
+        return sorted(str(k) for k in on if k not in META)
     return []
 
 
@@ -143,7 +201,7 @@ def _uses_from_steps(steps: Any) -> list[dict[str, Any]]:
         if c is None:
             continue
         c["step"] = idx + 1
-        c["line"] = step.get("__line__", 0)
+        c["line"] = _line_of(step, "uses")
         c["raw"] = str(step["uses"]).strip()
         out.append(c)
     return out
@@ -155,28 +213,34 @@ def parse_workflow(text: str) -> dict[str, Any] | None:
     if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
         return None
     top_perms = _token_writes(doc.get("permissions"))
+    top_secrets, top_all = _secrets_in(doc.get("env"))  # reaches every job
     jobs = []
     for job_id, job in doc["jobs"].items():
-        if job_id == "__line__" or not isinstance(job, dict):
+        if job_id in META or not isinstance(job, dict):
             continue
         uses = []
         if "uses" in job:  # the job calls a reusable workflow
             c = classify_uses(job["uses"])
             if c:
                 c["step"] = 0
-                c["line"] = job.get("__line__", 0)
+                c["line"] = _line_of(job, "uses")
                 c["raw"] = str(job["uses"]).strip()
                 uses.append(c)
         uses.extend(_uses_from_steps(job.get("steps")))
+        images = _images_of_job(job)
+        uses.extend(i for i in images if i["kind"] != "dynamic")
         perms = _token_writes(job.get("permissions"))
         if perms is None:
             perms = top_perms
+        names, everything = _secrets_in(job)
         jobs.append({
             "id": str(job_id),
             "line": job.get("__line__", 0),
             "uses": uses,
-            "secrets": _secrets_in(job),
-            "inherits_secrets": job.get("secrets") == "inherit",
+            "unresolved": sum(1 for i in images if i["kind"] == "dynamic"),
+            "secrets": sorted(names | top_secrets),
+            # passes every secret on, or reads the whole set
+            "inherits_secrets": job.get("secrets") == "inherit" or everything or top_all,
             "token_writes": perms,  # None = not declared
         })
     name = doc.get("name")
@@ -204,7 +268,7 @@ def parse_action(text: str) -> dict[str, Any] | None:
         if image.startswith("docker://"):
             c = classify_uses(image)
             if c:
-                c.update(step=0, line=runs.get("__line__", 0), raw=image)
+                c.update(step=0, line=_line_of(runs, "image"), raw=image)
                 uses.append(c)
     elif using.startswith("node"):
         runtime = "node"

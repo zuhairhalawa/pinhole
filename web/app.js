@@ -95,11 +95,14 @@ function chips(target, values, onPick) {
 }
 
 async function guard(out, fn) {
-  out.replaceChildren(el("p", { class: "muted" }, "Running…"));
+  // Only the newest request may write: a slower, older one must not replace it.
+  const ticket = (out.ticket = (out.ticket || 0) + 1);
+  const show = (...nodes) => { if (out.ticket === ticket) out.replaceChildren(...nodes); };
+  show(el("p", { class: "muted" }, "Running…"));
   try {
-    out.replaceChildren(...(await fn()).flat().filter(Boolean));
+    show(...(await fn()).flat().filter(Boolean));
   } catch (err) {
-    out.replaceChildren(el("p", { class: "err" }, err.message));
+    show(el("p", { class: "err" }, err.message));
   }
 }
 
@@ -111,12 +114,12 @@ async function numbers() {
   const r = s.rows[0], jr = j.rows[0], fr = f.rows[0], kr = k.rows[0];
   const card = (big, text, hot) => el("div", { class: `num${hot ? " hot" : ""}` }, el("b", {}, big), el("span", {}, text));
   $("numbers").replaceChildren(
-    card(num(r.repos), `repositories, ${num(r.uses)} “uses:” lines. ${pct(r.moving_uses, r.uses)} of the lines point at a moving tag or branch.`),
+    card(num(r.repos), `repositories. ${pct(r.moving_uses, r.uses)} of the ${num(r.uses)} references in their workflow files point at a moving tag or branch.`),
     card(pct(r.all_own_files_pinned_but_exposed_repos, r.all_own_files_pinned_repos),
-      `of the ${num(r.all_own_files_pinned_repos)} repositories that pin everything in their own files still run a moving reference inside someone else's pinned action (${num(r.all_own_files_pinned_but_exposed_repos)} repositories). A check of their own files reports 0.`, true),
+      `of the ${num(r.all_own_files_pinned_repos)} repositories that pin every reference in their own files still run a moving reference named in another repository's action or workflow (${num(r.all_own_files_pinned_but_exposed_repos)} repositories). A check of their own files reports 0.`, true),
     card(`${num(kr.through_an_action_tag)} + ${num(kr.through_a_container_image_tag)}`,
       `of those run a moving action tag, and a moving container image tag (${num(kr.through_both)} run both). In ${num(own.controlled_by_another_owner)} the code belongs to a different owner (${num(own.controlled_by_another_owner_not_github)} without counting GitHub's own).`),
-    card(num(fr.seen_only_by_graph), `job-to-moving-reference links are 2 or more hops away (deepest: ${fr.deepest}). ${num(jr.pinned_but_exposed_third_party_privileged_jobs)} fully pinned jobs with secrets or a write token run one inside someone else's action.`, true));
+    card(num(fr.only_in_other_repositories), `job-to-moving-reference links exist only because of other repositories' files (deepest path: ${fr.deepest} hops). ${num(jr.pinned_but_exposed_jobs)} jobs that get only pinned references from their own repository run one; ${num(jr.pinned_but_exposed_privileged_jobs)} of them can read a secret or have a declared write token.`, true));
 }
 
 function scan(repo) {
@@ -125,33 +128,38 @@ function scan(repo) {
     const info = (await query(Q.REPO, { repo })).rows[0];
     if (!info) return [el("p", { class: "err" }, `${repo} is not in this snapshot. Run "pinhole scan ${repo}" on your machine to read it live.`)];
     const p = { repo, min_depth: 1 };
-    const [moving, fixes, upstream] = await Promise.all([query(Q.SCAN, p), query(Q.FIXES, { repo }), query(Q.UPSTREAM, { repo })]);
+    const [moving, fixes, upstream, u1, u2] = await Promise.all([query(Q.SCAN, p), query(Q.FIXES, { repo }), query(Q.UPSTREAM, { repo }), query(Q.SCAN_UNREAD, { repo }), query(Q.JOB_UNREAD, { repo })]);
+    const unread = [...u1.rows, ...u2.rows];
     const deep = moving.rows.filter((m) => m.depth > 1);
     const out = [
-      el("p", { class: "lead" }, el("b", {}, info.repo), ` at commit ${String(info.commit).slice(0, 7)}: ${num(info.uses)} “uses:” lines, `,
-        `${num(info.direct_moving)} written with a moving reference, `,
-        el("b", {}, `${num(info.deep_moving)} moving references reached only through another action.`)),
+      el("p", { class: "lead" }, el("b", {}, info.repo), ` at commit ${String(info.commit).slice(0, 7)}: ${num(info.uses)} references in workflow files, `,
+        `${num(info.direct_moving)} of them moving. Deeper moving references: ${num(info.own_deep)} named in this repository's files, `,
+        el("b", {}, `${num(info.other_deep)} only in other repositories' files.`)),
     ];
     if (deep.length) {
-      out.push(el("h2", {}, "Hidden: not visible in the repository's own workflow files"));
+      out.push(el("h2", {}, "Deeper: not written in the repository's workflow files"));
       for (const m of deep.slice(0, 40)) {
         out.push(el("div", { class: "card" },
           el("div", { class: "where" }, `${m.workflow}:${m.line}`, m.privileged ? el("span", { class: "badge" }, "can read secrets or write") : null,
-            m.third_party ? null : el("span", { class: "badge" }, "inside this repository's own action"),
+            m.in_own_files ? el("span", { class: "badge" }, "named in this repository's own files") : null,
             ` · ${m.depth} hops`),
           pathView(m.job, m.path)));
       }
       if (deep.length > 40) out.push(el("p", { class: "muted" }, `…and ${deep.length - 40} more.`));
       out.push(showQuery("SCAN", p));
     } else {
-      out.push(el("p", {}, "No moving reference is hidden behind another action here."));
+      out.push(el("p", {}, unread.length ? "No deeper moving reference found in what could be read." : "No moving reference is hidden behind another action here."));
     }
     if (upstream.rows.length) {
-      out.push(el("h2", {}, "Needs the action's maintainer to fix"), table(upstream.rows, null, ["line", "jobs"]), showQuery("UPSTREAM", { repo }));
+      out.push(el("h2", {}, "Needs another repository's maintainer to fix"), table(upstream.rows, null, ["line", "jobs"]), showQuery("UPSTREAM", { repo }));
     }
     if (fixes.rows.length) {
-      out.push(el("h2", {}, "Can be fixed in this repository: write the commit instead of the tag"),
-        table(fixes.rows.slice(0, 60), ["workflow", "line", "now_written", "pin_to"], ["line"]), showQuery("FIXES", { repo }));
+      out.push(el("h2", {}, "Can be fixed in this repository: pin to a commit (images: pin by digest)"),
+        table(fixes.rows.slice(0, 60), ["file", "line", "now_written", "pin_to"], ["line"]), showQuery("FIXES", { repo }));
+    }
+    if (unread.length) {
+      out.push(el("h2", {}, `Incomplete: ${num(unread.length)} item(s) could not be read, so there may be more`),
+        table(unread.slice(0, 20), ["reference", "why"]));
     }
     return out;
   });
@@ -163,31 +171,34 @@ function takeover(action) {
     const info = (await query(Q.ACTION, { action })).rows[0];
     if (!info) return [el("p", { class: "err" }, `${action} is not in this snapshot.`)];
     const p = { action, limit: 12 };
-    const [direct, repos, cascade] = await Promise.all([query(Q.TAKEOVER_DIRECT, { action }), query(Q.TAKEOVER_REPOS, p), query(Q.CASCADE, p)]);
+    const [direct, repos, waveOne] = await Promise.all([query(Q.TAKEOVER_DIRECT, { action }), query(Q.TAKEOVER_REPOS, p), query(Q.WAVE_ONE_NAMES, { action })]);
+    const cascade = await query(Q.CASCADE, { ...p, first_wave: waveOne.rows[0]?.names || [] });
     const w = direct.rows[0];
     const out = [
       el("p", { class: "lead" }, "If the tags of ", el("b", {}, info.action), ` (publisher ${info.publisher}) were moved to other code:`),
       el("h2", {}, `Wave 1: ${num(w.repos)} repositories, ${num(w.jobs)} jobs`),
-      el("p", {}, `${num(w.privileged_jobs)} of those jobs can read a secret or write with the token. `,
-        el("b", {}, `${num(w.jobs_reached_only_through_another_action)} jobs reach it only through another action`),
-        ": their own workflow file does not name it."),
+      el("p", {}, `${num(w.privileged_jobs)} of those jobs can read a secret or have a declared write token. `,
+        el("b", {}, `${num(w.jobs_reached_only_through_another_action)} jobs reach a moving reference to it only through another action.`)),
       table(repos.rows, null, ["stars", "jobs", "privileged_jobs", "nearest_depth"]),
       showQuery("TAKEOVER_REPOS", p),
     ];
     if (cascade.rows.length) {
       out.push(el("h2", {}, "Later waves: actions whose own repository runs it in a privileged job"),
-        el("p", { class: "muted" }, "If that job's access allows a release, the users of that action are reached too. This is how the March 2025 tj-actions incident spread."));
+        el("p", { class: "muted" }, "If that job's access allows a release, the users of that action are reached too (whether it does is not checked). Public reports describe a likely chain of this kind in the March 2025 tj-actions incident."));
       for (const c of cascade.rows) {
         const proof = (await query(Q.REACH_PROOF, { a: c.chain[c.chain.length - 2], b: c.chain[c.chain.length - 1], limit: 1 })).rows[0];
         const chain = [];
         c.chain.forEach((name, i) => { if (i) chain.push(el("span", { class: "arrow" }, "→")); chain.push(el("div", { class: "node action" }, el("small", {}, i ? `wave ${i + 1}` : "start"), name)); });
         out.push(el("div", { class: "card" },
-          el("div", { class: "where" }, `then ${num(c.downstream_repos)} more repositories, ${num(c.downstream_jobs)} jobs`),
+          el("div", { class: "where" }, `then ${num(c.downstream_repos)} repositories not in wave 1, ${num(c.downstream_jobs)} jobs`),
           el("div", { class: "path" }, chain),
           proof ? el("div", { class: "where", style: "margin-top:10px" }, `proof: ${proof.repo} ${proof.workflow} (token ${proof.token}; secrets: ${proof.secrets.join(", ") || "none"})`) : null,
           proof ? pathView(proof.job, proof.path) : null));
       }
       out.push(showQuery("CASCADE", p));
+    } else {
+      out.push(el("p", { class: "muted" }, "Later waves: no repository outside wave 1 was found through a release of another action."),
+        showQuery("CASCADE", p));
     }
     return out;
   });
@@ -198,8 +209,8 @@ function hubs() {
     const p = { limit: 15 };
     const [h, t, pub] = await Promise.all([query(Q.HIDDEN_HUBS, p), query(Q.MOST_TRUSTED, p), query(Q.PUBLISHERS, p)]);
     return [
-      el("h2", {}, "Moving references inside other actions"),
-      el("p", { class: "muted" }, "If the maintainer of the left-hand action pins this one line, that hidden path is gone for the repositories counted."),
+      el("h2", {}, "Moving references named in other repositories' actions"),
+      el("p", { class: "muted" }, "If the maintainer of the left-hand action pins this line, their next release no longer has this path. Users get that when they move to the new release."),
       table(h.rows, null, ["jobs", "repos"]), showQuery("HIDDEN_HUBS", p),
       el("h2", {}, "Actions most often run by a moving reference, at any depth"),
       table(t.rows, null, ["repos", "jobs", "privileged_jobs"]), showQuery("MOST_TRUSTED", p),
@@ -214,7 +225,7 @@ const EXAMPLES = {
   "What is in the graph": "MATCH (n) RETURN labels(n)[0] AS label, count(*) AS count ORDER BY count DESC",
   "Relationship types": "MATCH ()-[r]->() RETURN type(r) AS type, count(*) AS count ORDER BY count DESC",
   "Composite actions with the most moving references inside": "MATCH (a:Action)<-[:VERSION_OF]-(v:Version)-[:USES]->(m:Version {pinned: false})\nRETURN a.name AS action, count(DISTINCT m) AS moving_inside\nORDER BY moving_inside DESC LIMIT 15",
-  "Takeover chains of length 2": "MATCH p = (a:Action)-[:CAN_REACH]->(b:Action)-[:CAN_REACH]->(c:Action)\nWHERE a <> c\nRETURN a.name, b.name, c.name LIMIT 15",
+  "Secrets read by jobs that run moving code from another repository's file": "MATCH (j:Job)-[:RUNS_MOVING {in_other_files: true, in_own_files: false}]->(:Version)\nWITH DISTINCT j\nMATCH (j)-[:READS]->(s:Secret)\nRETURN s.name AS secret_name, count(DISTINCT s.repo) AS repos, count(DISTINCT j) AS jobs\nORDER BY repos DESC, jobs DESC, secret_name LIMIT 15",
 };
 
 function cypher() {
@@ -227,22 +238,8 @@ function cypher() {
 // ------------------------------------------------------------------ start
 
 async function start() {
-  $("main").hidden = false;
-  await numbers();
-  // Start with repositories whose hidden moving code belongs to someone other than them or GitHub.
-  const hidden = await query(`
-    MATCH (p:Publisher)-[:OWNS]->(r:Repo) WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.third_deep > 0
-    MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job {privileged: true})-[:RUNS_MOVING {third_party: true}]->(v:Version)
-    WHERE v.owner <> toLower(p.name) AND NOT v.owner IN ['actions', 'github']
-    RETURN DISTINCT r.name AS name, r.stars AS stars ORDER BY stars DESC LIMIT 8`);
-  chips($("scan-chips"), hidden.rows.map((r) => r.name), scan);
-  const all = await query("MATCH (r:Repo) WHERE r.uses_count > 0 RETURN r.name AS name ORDER BY r.stars DESC");
-  $("repo-list").replaceChildren(...all.rows.map((r) => el("option", { value: r.name })));
-  const acts = await query(Q.MOST_TRUSTED, { limit: 400 });
-  $("action-list").replaceChildren(...acts.rows.map((r) => el("option", { value: r.action })));
-  const casc = await query("MATCH (a:Action)-[:CAN_REACH]->(b:Action) WITH a, count(b) AS reach ORDER BY reach DESC LIMIT 6 RETURN a.name AS name");
-  chips($("takeover-chips"), casc.rows.map((r) => r.name), takeover);
-
+  // Wire every control first, so no click or Enter key can come before its handler
+  // (an unhandled form submit would reload the page and the whole graph).
   $("scan-form").addEventListener("submit", (e) => { e.preventDefault(); const v = $("scan-input").value.trim(); if (v) scan(v); });
   $("takeover-form").addEventListener("submit", (e) => { e.preventDefault(); const v = $("takeover-input").value.trim(); if (v) takeover(v); });
   $("cypher-form").addEventListener("submit", (e) => { e.preventDefault(); cypher(); });
@@ -259,7 +256,27 @@ async function start() {
       if (tab.dataset.tab === "hubs" && !hubsLoaded) { hubsLoaded = true; hubs(); }
     });
   }
-  if (hidden.rows.length) scan(hidden.rows[0].name);
+
+  $("main").hidden = false;
+  await numbers();
+  // Start with repositories whose hidden moving code belongs to someone other than them or GitHub.
+  const hidden = await query(`
+    MATCH (p:Publisher)-[:OWNS]->(r:Repo) WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.other_deep > 0
+    MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job {privileged: true})-[:RUNS_MOVING {in_other_files: true}]->(v:Version)
+    WHERE v.owner <> toLower(p.name) AND NOT v.owner IN ['actions', 'github']
+    RETURN DISTINCT r.name AS name, r.stars AS stars ORDER BY stars DESC LIMIT 8`);
+  chips($("scan-chips"), hidden.rows.map((r) => r.name), scan);
+  // Show a first example in the same step, so it can never replace a visitor's own choice.
+  if (hidden.rows.length && !$("scan-input").value) scan(hidden.rows[0].name);
+  const all = await query("MATCH (r:Repo) WHERE r.uses_count > 0 RETURN r.name AS name ORDER BY r.stars DESC");
+  $("repo-list").replaceChildren(...all.rows.map((r) => el("option", { value: r.name })));
+  const acts = await query(Q.MOST_TRUSTED, { limit: 400 });
+  $("action-list").replaceChildren(...acts.rows.map((r) => el("option", { value: r.action })));
+  const throughOthers = await query(`
+    MATCH (a:Action)<-[:VERSION_OF]-(:Version {pinned: false})<-[m:RUNS_MOVING]-(j:Job)
+    WITH a, j, min(m.depth) AS nearest WHERE nearest > 1
+    RETURN a.name AS name, count(j) AS jobs ORDER BY jobs DESC, name LIMIT 6`);
+  chips($("takeover-chips"), throughOthers.rows.map((r) => r.name), takeover);
 }
 
 (async () => {

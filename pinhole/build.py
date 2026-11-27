@@ -10,10 +10,10 @@ Graph model (see docs/MODEL.md):
 
 Derived by Cypher after loading (conclusions stored as relationships):
 
-  (Job)-[:RUNS_MOVING {depth, third_party}]->(Version)
+  (Job)-[:RUNS_MOVING {depth, in_own_files, in_other_files}]->(Version)
                                             the job runs this moving reference, `depth` hops
-                                            away (1 = written in the workflow). third_party:
-                                            it sits inside someone else's action
+                                            away (1 = written in the workflow). The two flags
+                                            say whose file names it
   (Action)-[:CAN_REACH {jobs}]->(Action)    a moving version of the first action runs in a
                                             privileged job of the repo that hosts the second
 """
@@ -53,19 +53,28 @@ DERIVE = [
     MERGE (j)-[r:RUNS_MOVING]->(m)
     ON CREATE SET r.depth = depth
     """,
-    # 2. Is the moving reference inside someone else's action (third party), or only
-    #    inside the repository's own local actions and reusable workflows?
-    "MATCH (:Job)-[r:RUNS_MOVING]->() WHERE r.depth > 1 SET r.third_party = false",
+    # 2. Who wrote the line that names the moving reference: a file of this
+    #    repository (workflow, local action, or the repo referenced by name), a file
+    #    of another repository, or both? Different paths can give both.
+    "MATCH (:Job)-[r:RUNS_MOVING]->() SET r.in_own_files = false, r.in_other_files = false",
     """
-    MATCH (j:Job)-[:USES]->+(:Version {local: false})-[:USES]->(m:Version {pinned: false})
+    MATCH (j:Job)-[:USES]->(m:Version {pinned: false})
     WITH DISTINCT j, m
-    MATCH (j)-[r:RUNS_MOVING]->(m) WHERE r.depth > 1
-    SET r.third_party = true
+    MATCH (j)-[r:RUNS_MOVING]->(m)
+    SET r.in_own_files = true
     """,
-    # 3. A job is privileged when it reads a secret or its token may write.
+    """
+    MATCH (repo:Repo)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)-[:USES]->+(f:Version)
+          -[:USES]->(m:Version {pinned: false})
+    WITH j, m, collect(DISTINCT f.home = toLower(repo.name)) AS own
+    MATCH (j)-[r:RUNS_MOVING]->(m)
+    SET r.in_own_files = r.in_own_files OR true IN own, r.in_other_files = false IN own
+    """,
+    # 3. A job is privileged when it reads a secret or declares a token that can write.
+    #    A token with no declaration is not counted: its default is a repository setting.
     """
     MATCH (j:Job)
-    SET j.privileged = (j.secret_count > 0 OR j.inherits_secrets OR j.token <> 'read')
+    SET j.privileged = (j.secret_count > 0 OR j.inherits_secrets OR j.token = 'write')
     """,
     # 4. Action a can reach action b: a moving version of a runs in a privileged
     #    job of the repository that hosts b.
@@ -78,25 +87,68 @@ DERIVE = [
     MERGE (a)-[c:CAN_REACH]->(b) SET c.jobs = jobs
     """,
     # 5. Per-job and per-repo counters used by the headline numbers.
-    #    direct_moving: moving `uses:` lines in the workflow file (what a flat check sees)
-    #    own_deep:      moving references inside the repository's own local actions
-    #    third_deep:    moving references inside someone else's action
+    #    direct_moving: moving references in the workflow file (what a flat check sees)
+    #    own_deep:      deeper ones named in another file of this repository
+    #    other_deep:    deeper ones named only in files of other repositories
     """
     MATCH (j:Job)
     SET j.uses_count = COUNT { (j)-[:USES]->() },
         j.direct_moving = COUNT { (j)-[:USES]->(:Version {pinned: false}) },
-        j.own_deep = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 AND NOT r.third_party },
-        j.third_deep = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 AND r.third_party }
+        j.own_deep = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 AND r.in_own_files },
+        j.other_deep = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 AND NOT r.in_own_files }
     """,
     """
     MATCH (r:Repo)
     OPTIONAL MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)
     WITH r, sum(j.uses_count) AS uses, sum(j.direct_moving) AS direct, sum(j.own_deep) AS own,
-         sum(j.third_deep) AS third
-    SET r.uses_count = uses, r.direct_moving = direct, r.own_deep = own, r.third_deep = third,
-        r.deep_moving = own + third
+         sum(j.other_deep) AS other
+    SET r.uses_count = uses, r.direct_moving = direct, r.own_deep = own, r.other_deep = other,
+        r.deep_moving = own + other
     """,
 ]
+
+
+# What DERIVE writes. The browser demo receives these ready-made (see plan()),
+# because working them out in WebAssembly takes much longer than loading them.
+JOB_DERIVED = ("privileged", "uses_count", "direct_moving", "own_deep", "other_deep")
+REPO_DERIVED = ("uses_count", "direct_moving", "own_deep", "other_deep", "deep_moving")
+READ_DERIVED = {
+    "jobs": "MATCH (j:Job) RETURN j.id AS key, " + ", ".join(f"j.{k} AS {k}" for k in JOB_DERIVED),
+    "repos": "MATCH (r:Repo) RETURN r.name AS key, " + ", ".join(f"r.{k} AS {k}" for k in REPO_DERIVED),
+    "runs": """MATCH (j:Job)-[r:RUNS_MOVING]->(v:Version)
+        RETURN j.id AS job, v.id AS version, r.depth AS depth, r.in_own_files AS in_own_files,
+               r.in_other_files AS in_other_files ORDER BY job, version""",
+    "reach": """MATCH (a:Action)-[c:CAN_REACH]->(b:Action)
+        RETURN a.name AS a, b.name AS b, c.jobs AS jobs ORDER BY a, b""",
+}
+LOAD_RUNS = """
+    UNWIND $rows AS row
+    MATCH (j:Job {id: row.job}), (v:Version {id: row.version})
+    CREATE (j)-[:RUNS_MOVING {depth: row.depth, in_own_files: row.in_own_files,
+                              in_other_files: row.in_other_files}]->(v)
+"""
+LOAD_REACH = """
+    UNWIND $rows AS row
+    MATCH (a:Action {name: row.a}), (b:Action {name: row.b})
+    CREATE (a)-[:CAN_REACH {jobs: row.jobs}]->(b)
+"""
+
+
+def _props(keys: tuple[str, ...], wanted: bool) -> str:
+    return "".join(f", {k}: row.{k}" for k in keys) if wanted else ""
+
+
+def derived_results(steps: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Run a full load natively and read back what DERIVE worked out."""
+    db = relate.connect(":memory:")
+    try:
+        run_plan(db, steps)
+        found = {name: [dict(r) for r in db.execute(query)] for name, query in READ_DERIVED.items()}
+    finally:
+        db.close()
+    for name in ("jobs", "repos"):
+        found[name] = {row.pop("key"): row for row in found[name]}
+    return found
 
 
 def _read(path: Path) -> list[dict[str, Any]]:
@@ -134,11 +186,14 @@ def _use_target(use: dict[str, Any]) -> str | None:
     return use.get("key")
 
 
-def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[dict[str, Any]] | dict[str, Any] | None]]:
+def plan(snapshot: Path, max_repos: int | None = None, derived: dict[str, Any] | None = None
+         ) -> list[tuple[str, list[dict[str, Any]] | dict[str, Any] | None]]:
     """The full load as a list of (cypher, rows) steps.
 
-    build() runs the steps with the native engine. export_web() writes the same
-    steps to JSON so the browser (Relate compiled to WebAssembly) runs them too.
+    build() runs the steps with the native engine. They end with DERIVE, the
+    Cypher that works out the derived links. When `derived` is given (the result
+    of derived_results()), the steps load those results instead. export_web()
+    does that, so the browser (Relate compiled to WebAssembly) only has to load.
     """
     meta = json.loads((snapshot / "meta.json").read_text())
     repos = _read(snapshot / "repos.jsonl.gz")
@@ -189,7 +244,8 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
                                  "token": _token(job["token_writes"]),
                                  "token_writes": job["token_writes"] or [],
                                  "secret_count": len(job["secrets"]),
-                                 "inherits_secrets": job["inherits_secrets"]})
+                                 "inherits_secrets": job["inherits_secrets"],
+                                 "unresolved": job.get("unresolved", 0)})
                 for s in job["secrets"]:
                     sid = f"{r['repo']}:{s}"
                     secret_rows[sid] = {"id": sid, "name": s, "repo": r["repo"]}
@@ -210,7 +266,8 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
                                       "pinned": a["pinned"], "kind": a["kind"], "local": a["local"],
                                       "repo": owner_repo, "publisher": owner_repo.split("/")[0],
                                       "runtime": "unknown", "found": False, "resolved": None}
-        v.update(runtime=a["runtime"], found=a["found"], resolved=a["resolved"], kind=a["kind"])
+        v.update(runtime=a["runtime"], found=a["found"], resolved=a["resolved"], kind=a["kind"],
+                 unresolved=a.get("unresolved", 0))
         for use in a["uses"]:
             key = want_version(use)
             if key:
@@ -220,6 +277,8 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
     version_rows = sorted(versions.values(), key=lambda v: v["id"])
     for v in version_rows:
         v["owner"] = (v["publisher"] or image_owner(v["name"])).lower()
+        v["home"] = v["repo"].lower() if v["repo"] else None  # repository holding its file
+        v.setdefault("unresolved", 0)
     action_rows: dict[str, dict[str, Any]] = {}
     for v in version_rows:
         action_rows.setdefault(v["name"], {"name": v["name"], "kind": v["kind"], "runtime": v["runtime"],
@@ -228,6 +287,12 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
             action_rows[v["name"]]["runtime"] = v["runtime"]
     publishers = sorted({r["publisher"] for r in repo_rows} | {a["publisher"] for a in action_rows.values() if a["publisher"]})
 
+    if derived is not None:
+        for row in job_rows:
+            row.update(derived["jobs"][row["id"]])
+        for row in repo_rows:
+            row.update(derived["repos"][row["name"]])
+
     db.execute(
         "CREATE (:Snapshot {name: $name, as_of: $as_of, collected_at: $collected_at, source: $source})",
         {k: meta[k] for k in ("name", "as_of", "collected_at", "source")},
@@ -235,7 +300,7 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
     _load(db, "UNWIND $rows AS row CREATE (:Publisher {name: row.name})", [{"name": p} for p in publishers])
     _load(db, """
         UNWIND $rows AS row
-        CREATE (r:Repo {name: row.name, stars: row.stars, commit: row.commit, committed: row.committed})
+        CREATE (r:Repo {name: row.name, stars: row.stars, commit: row.commit, committed: row.committed""" + _props(REPO_DERIVED, derived is not None) + """})
         WITH r, row MATCH (p:Publisher {name: row.publisher}) CREATE (p)-[:OWNS]->(r)
     """, repo_rows)
     _load(db, """
@@ -248,7 +313,7 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
         MATCH (w:Workflow {id: row.wf})
         CREATE (w)-[:HAS_JOB]->(:Job {id: row.id, name: row.name, line: row.line, token: row.token,
                 token_writes: row.token_writes, secret_count: row.secret_count,
-                inherits_secrets: row.inherits_secrets})
+                inherits_secrets: row.inherits_secrets, unresolved: row.unresolved""" + _props(JOB_DERIVED, derived is not None) + """})
     """, job_rows)
     _load(db, "UNWIND $rows AS row CREATE (:Secret {id: row.id, name: row.name, repo: row.repo})",
           sorted(secret_rows.values(), key=lambda s: s["id"]))
@@ -271,7 +336,7 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
         MATCH (a:Action {name: row.name})
         CREATE (:Version {id: row.id, name: row.name, ref: row.ref, pinned: row.pinned, runtime: row.runtime,
                           kind: row.kind, found: row.found, local: row.local, resolved: row.resolved,
-                          owner: row.owner})
+                          owner: row.owner, home: row.home, unresolved: row.unresolved})
                -[:VERSION_OF]->(a)
     """, version_rows)
     _load(db, """
@@ -285,7 +350,11 @@ def plan(snapshot: Path, max_repos: int | None = None) -> list[tuple[str, list[d
         CREATE (a)-[:USES {step: row.step, line: row.line, raw: row.raw}]->(v)
     """, nested_rows)
 
-    steps.extend((stmt, None) for stmt in DERIVE)
+    if derived is None:
+        steps.extend((stmt, None) for stmt in DERIVE)
+    else:
+        _load(db, LOAD_RUNS, derived["runs"])
+        _load(db, LOAD_REACH, derived["reach"])
     return steps
 
 
@@ -320,7 +389,8 @@ def build(snapshot: Path, store: Path, quiet: bool = False) -> dict[str, int]:
 
 def export_web(snapshot: Path, out: Path, max_repos: int | None = None) -> int:
     """Write the load plan as gzip JSON for the browser demo."""
-    steps = plan(snapshot, max_repos)
+    derived = derived_results(plan(snapshot, max_repos))
+    steps = plan(snapshot, max_repos, derived)
     payload = {"snapshot": snapshot.name, "steps": [{"cypher": " ".join(q.split()), "params": p} for q, p in steps]}
     out.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(payload, separators=(",", ":")).encode()

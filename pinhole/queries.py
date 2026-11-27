@@ -17,34 +17,35 @@ RETURN count(r) AS repos,
        count(CASE WHEN r.direct_moving = 0 THEN 1 END) AS workflows_pinned_repos,
        count(CASE WHEN r.direct_moving = 0 AND r.deep_moving > 0 THEN 1 END) AS workflows_pinned_but_exposed_repos,
        count(CASE WHEN r.direct_moving = 0 AND r.own_deep = 0 THEN 1 END) AS all_own_files_pinned_repos,
-       count(CASE WHEN r.direct_moving = 0 AND r.own_deep = 0 AND r.third_deep > 0 THEN 1 END)
+       count(CASE WHEN r.direct_moving = 0 AND r.own_deep = 0 AND r.other_deep > 0 THEN 1 END)
          AS all_own_files_pinned_but_exposed_repos
 """
 
+# "Pinned" here means: every reference this repository's own files give the job is pinned.
 JOB_SUMMARY = """
 MATCH (j:Job) WHERE j.uses_count > 0
 RETURN count(j) AS jobs,
-       count(CASE WHEN j.direct_moving = 0 THEN 1 END) AS pinned_jobs,
-       count(CASE WHEN j.direct_moving = 0 AND j.own_deep + j.third_deep > 0 THEN 1 END) AS pinned_but_exposed_jobs,
-       count(CASE WHEN j.direct_moving = 0 AND j.third_deep > 0 THEN 1 END) AS pinned_but_exposed_third_party_jobs,
-       count(CASE WHEN j.direct_moving = 0 AND j.third_deep > 0 AND j.privileged THEN 1 END)
-         AS pinned_but_exposed_third_party_privileged_jobs
+       count(CASE WHEN j.direct_moving = 0 AND j.own_deep = 0 THEN 1 END) AS pinned_jobs,
+       count(CASE WHEN j.direct_moving = 0 AND j.own_deep = 0 AND j.other_deep > 0 THEN 1 END)
+         AS pinned_but_exposed_jobs,
+       count(CASE WHEN j.direct_moving = 0 AND j.own_deep = 0 AND j.other_deep > 0 AND j.privileged THEN 1 END)
+         AS pinned_but_exposed_privileged_jobs
 """
 
-# What a flat check of the workflow file sees, against what the graph sees.
+# (job, moving reference) links: what the workflow file shows, against what the graph finds.
 FLAT_VS_GRAPH = """
 MATCH (j:Job)-[r:RUNS_MOVING]->(v:Version)
-RETURN count(CASE WHEN r.depth = 1 THEN 1 END) AS seen_by_flat_check,
-       count(CASE WHEN r.depth > 1 THEN 1 END) AS seen_only_by_graph,
-       count(CASE WHEN r.depth > 1 AND r.third_party THEN 1 END) AS inside_third_party_actions,
+RETURN count(CASE WHEN r.depth = 1 THEN 1 END) AS in_the_workflow_file,
+       count(CASE WHEN r.depth > 1 THEN 1 END) AS deeper,
+       count(CASE WHEN r.depth > 1 AND NOT r.in_own_files THEN 1 END) AS only_in_other_repositories,
        max(r.depth) AS deepest
 """
 
 # The repositories of headline B, split by what kind of moving reference they run.
 EXPOSED_BY_KIND = """
-MATCH (r:Repo) WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.third_deep > 0
+MATCH (r:Repo) WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.other_deep > 0
 OPTIONAL MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(:Job)-[m:RUNS_MOVING]->(v:Version)
-WHERE m.third_party
+WHERE m.in_other_files
 WITH r, count(DISTINCT CASE WHEN v.kind = 'image' THEN v END) AS images,
         count(DISTINCT CASE WHEN v.kind <> 'image' THEN v END) AS actions
 RETURN count(r) AS repos,
@@ -53,12 +54,12 @@ RETURN count(r) AS repos,
        count(CASE WHEN actions > 0 AND images > 0 THEN 1 END) AS through_both
 """
 
-# Who controls the hidden moving code in the repositories of headline B?
+# Who controls the moving code in the repositories of headline B?
 EXPOSED_BY_OWNER = """
 MATCH (p:Publisher)-[:OWNS]->(r:Repo)
-WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.third_deep > 0
+WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.other_deep > 0
 MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(:Job)-[m:RUNS_MOVING]->(v:Version)
-WHERE m.third_party
+WHERE m.in_other_files
 WITH r, collect(DISTINCT v.owner) AS owners, toLower(p.name) AS me
 RETURN count(CASE WHEN any(o IN owners WHERE o <> me) THEN 1 END) AS controlled_by_another_owner,
        count(CASE WHEN any(o IN owners WHERE o <> me AND NOT o IN ['actions', 'github']) THEN 1 END)
@@ -77,7 +78,7 @@ REPO = """
 MATCH (r:Repo) WHERE toLower(r.name) = toLower($repo)
 RETURN r.name AS repo, r.stars AS stars, r.commit AS commit, r.uses_count AS uses,
        r.direct_moving AS direct_moving, r.deep_moving AS deep_moving,
-       r.own_deep AS own_deep, r.third_deep AS third_deep
+       r.own_deep AS own_deep, r.other_deep AS other_deep
 """
 
 # Every moving reference a repository runs, with the shortest path that proves it.
@@ -86,31 +87,58 @@ MATCH (r:Repo)-[:HAS_WORKFLOW]->(w:Workflow)-[:HAS_JOB]->(j:Job)-[m:RUNS_MOVING]
 WHERE toLower(r.name) = toLower($repo) AND m.depth >= $min_depth
 MATCH p = SHORTEST 1 (j)-[:USES]->+(v)
 RETURN w.path AS workflow, j.name AS job, j.privileged AS privileged, j.secret_count AS secrets,
-       j.token AS token, v.id AS moving, m.depth AS depth, coalesce(m.third_party, false) AS third_party,
+       j.token AS token, v.id AS moving, m.depth AS depth, m.in_own_files AS in_own_files,
        [n IN nodes(p)[1..] | n.id] AS path,
        relationships(p)[0].line AS line
 ORDER BY depth DESC, workflow, job, moving
 """
 
-# Lines the repository owner can fix alone: direct moving references, with the
-# commit the tag pointed to when the snapshot was taken.
+# Lines the repository owner can fix alone: moving references named in the
+# repository's own files, with the commit the tag pointed to in the snapshot.
+# An image has no commit; it can be pinned by digest (image@sha256:...).
 FIXES = """
-MATCH (r:Repo)-[:HAS_WORKFLOW]->(w:Workflow)-[:HAS_JOB]->(j:Job)-[u:USES]->(v:Version {pinned: false})
-WHERE toLower(r.name) = toLower($repo) AND v.kind <> 'image'
-RETURN w.path AS workflow, u.line AS line, u.raw AS now_written,
-       CASE WHEN v.resolved IS NULL THEN NULL ELSE v.name + '@' + v.resolved + ' # ' + v.ref END AS pin_to,
+CALL {
+  MATCH (r:Repo)-[:HAS_WORKFLOW]->(w:Workflow)-[:HAS_JOB]->(j:Job)-[u:USES]->(v:Version {pinned: false})
+  WHERE toLower(r.name) = toLower($repo)
+  RETURN w.path AS file, u.line AS line, u.raw AS now_written, v, j
+  UNION
+  MATCH (r:Repo)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)-[:USES]->+(f:Version)
+        -[u:USES]->(v:Version {pinned: false})
+  WHERE toLower(r.name) = toLower($repo) AND f.home = toLower(r.name)
+  RETURN substring(f.name, size(f.home) + 1) AS file, u.line AS line, u.raw AS now_written, v, j
+}
+RETURN file, line, now_written,
+       CASE WHEN v.kind = 'image' OR v.resolved IS NULL THEN NULL
+            ELSE v.name + '@' + v.resolved + ' # ' + v.ref END AS pin_to,
        count(DISTINCT j) AS jobs
-ORDER BY workflow, line
+ORDER BY file, line, now_written
 """
 
-# References the owner cannot fix alone: they sit inside someone else's action.
+# References the owner cannot fix alone: they are named in another repository's file.
 UPSTREAM = """
 MATCH (r:Repo)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)-[m:RUNS_MOVING]->(v:Version)
-WHERE toLower(r.name) = toLower($repo) AND m.depth > 1
-MATCH (parent:Version)-[u:USES]->(v)
-WHERE (j)-[:USES]->(parent) OR (j)-[:USES]->(:Version)-[:USES]->+(parent)
-RETURN parent.id AS inside, v.id AS moving, u.line AS line, count(DISTINCT j) AS jobs
+WHERE toLower(r.name) = toLower($repo) AND m.in_other_files
+MATCH (f:Version)-[u:USES]->(v)
+WHERE f.home <> toLower(r.name) AND ((j)-[:USES]->(f) OR (j)-[:USES]->(:Version)-[:USES]->+(f))
+RETURN f.id AS inside, v.id AS moving, u.line AS line, count(DISTINCT j) AS jobs
 ORDER BY jobs DESC, inside, moving
+"""
+
+# What could not be read for this repository. While this is not empty, "nothing
+# found" is not the same as "nothing there".
+SCAN_UNREAD = """
+MATCH (r:Repo)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)-[:USES]->+(d:Version)
+WHERE toLower(r.name) = toLower($repo) AND d.kind <> 'image' AND (NOT d.found OR d.unresolved > 0)
+RETURN DISTINCT d.id AS reference,
+       CASE WHEN d.found THEN 'has a path or image chosen at run time' ELSE 'definition not read' END AS why
+ORDER BY reference
+"""
+
+JOB_UNREAD = """
+MATCH (r:Repo)-[:HAS_WORKFLOW]->(w:Workflow)-[:HAS_JOB]->(j:Job)
+WHERE toLower(r.name) = toLower($repo) AND j.unresolved > 0
+RETURN w.path + ' job ' + j.name AS reference, 'container image chosen at run time' AS why
+ORDER BY reference
 """
 
 # ---------------------------------------------------------------- one action
@@ -132,15 +160,33 @@ RETURN v.id AS uses, v.pinned AS pinned, v.runtime AS runtime, v.found AS defini
 ORDER BY hops, moving
 """
 
+BRINGS_UNREAD = """
+MATCH (v:Version) WHERE toLower(v.id) = toLower($uses)
+MATCH (v)-[:USES]->*(d:Version)
+WHERE d.kind <> 'image' AND (NOT d.found OR d.unresolved > 0)
+RETURN DISTINCT d.id AS reference,
+       CASE WHEN d.found THEN 'has a path or image chosen at run time' ELSE 'definition not read' END AS why
+ORDER BY reference
+"""
+
 # Wave 1 of a takeover: jobs that run a moving version of this action.
 TAKEOVER_DIRECT = """
-MATCH (a:Action)<-[:VERSION_OF]-(v:Version {pinned: false})<-[m:RUNS_MOVING]-(j:Job)
-      <-[:HAS_JOB]-(w:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
+MATCH (a:Action)<-[:VERSION_OF]-(:Version {pinned: false})<-[m:RUNS_MOVING]-(j:Job)
+      <-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
 WHERE toLower(a.name) = toLower($action)
-RETURN count(DISTINCT r) AS repos, count(DISTINCT j) AS jobs,
-       count(DISTINCT CASE WHEN j.privileged THEN j END) AS privileged_jobs,
-       count(DISTINCT CASE WHEN m.depth > 1 THEN j END) AS jobs_reached_only_through_another_action,
-       sum(j.secret_count) AS secret_reads
+WITH r, j, min(m.depth) AS nearest
+RETURN count(DISTINCT r) AS repos, count(j) AS jobs,
+       count(CASE WHEN j.privileged THEN 1 END) AS privileged_jobs,
+       count(CASE WHEN nearest > 1 THEN 1 END) AS jobs_reached_only_through_another_action,
+       count(DISTINCT CASE WHEN nearest = 1 THEN r END) AS repos_naming_it_in_a_workflow
+"""
+
+# The repository names of wave 1, so later waves count only new repositories.
+WAVE_ONE_NAMES = """
+MATCH (a:Action)<-[:VERSION_OF]-(:Version {pinned: false})<-[:RUNS_MOVING]-(:Job)
+      <-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
+WHERE toLower(a.name) = toLower($action)
+RETURN collect(DISTINCT r.name) AS names
 """
 
 TAKEOVER_REPOS = """
@@ -154,8 +200,9 @@ ORDER BY privileged_jobs DESC, stars DESC
 LIMIT $limit
 """
 
-# Later waves: actions whose own release pipeline runs a moving version of the
-# start action in a privileged job. CAN_REACH is derived at build time.
+# Later waves: actions whose own repository runs a moving version of the start
+# action in a privileged job. CAN_REACH is derived at build time. The downstream
+# counts leave out repositories already in wave 1.
 CASCADE = """
 MATCH p = (a:Action)-[:CAN_REACH]->{1,3}(b:Action)
 WHERE toLower(a.name) = toLower($action) AND a <> b
@@ -164,7 +211,7 @@ MATCH q = SHORTEST 1 (a:Action)-[:CAN_REACH]->{1,3}(b)
 WHERE toLower(a.name) = toLower($action)
 OPTIONAL MATCH (b)<-[:VERSION_OF]-(:Version {pinned: false})<-[:RUNS_MOVING]-(j:Job)
       <-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
-WHERE NOT (b)-[:HOSTED_IN]->(r)
+WHERE NOT (b)-[:HOSTED_IN]->(r) AND NOT r.name IN $first_wave
 WITH b, wave, q, count(DISTINCT r) AS downstream_repos, count(DISTINCT j) AS downstream_jobs
 WHERE downstream_repos > 0
 RETURN b.name AS action, wave + 1 AS wave, [n IN nodes(q) | n.name] AS chain,
@@ -202,15 +249,17 @@ LIMIT 1
 
 # ---------------------------------------------------------------- whole snapshot
 
-# Moving references that sit inside other actions, ranked by how many jobs run them.
-# Pinning one of these upstream removes that hidden path for the jobs counted.
+# Moving references named in other repositories' files, ranked by how many
+# repositories run them through that file. If its maintainer pins the line, a new
+# release no longer has this path. Users get that when they move to the release.
 HIDDEN_HUBS = """
-MATCH (j:Job)-[:USES]->+(parent:Version)-[:USES]->(v:Version {pinned: false})
-WITH DISTINCT j, parent, v
+MATCH (j:Job)-[:USES]->+(f:Version)-[:USES]->(v:Version {pinned: false})
+WITH DISTINCT j, f, v
 MATCH (j)-[m:RUNS_MOVING]->(v) WHERE m.depth > 1
-MATCH (parent)-[:VERSION_OF]->(pa:Action)
+MATCH (f)-[:VERSION_OF]->(fa:Action)
 MATCH (j)<-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
-RETURN pa.name AS inside_action, v.id AS moving, count(DISTINCT j) AS jobs, count(DISTINCT r) AS repos
+WHERE f.home <> toLower(r.name)
+RETURN fa.name AS inside_action, v.id AS moving, count(DISTINCT j) AS jobs, count(DISTINCT r) AS repos
 ORDER BY repos DESC, jobs DESC, inside_action, moving
 LIMIT $limit
 """

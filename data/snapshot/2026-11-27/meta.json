@@ -1,7 +1,7 @@
 {
   "name": "2026-11-27",
   "as_of": "now",
-  "collected_at": "2026-11-27T15:57:25Z",
+  "collected_at": "2026-11-27T19:32:20Z",
   "requested_repos": 3000,
   "extra_repos": [
     "relatedb/relate",
@@ -13,7 +13,50 @@
     "neo4j/graph-data-science",
     "neo4j/mcp"
   ],
-  "repos_with_workflows": 2020,
-  "action_versions": 8875,
+  "listed_repos": 3000,
+  "min_stars_listed": 16296,
+  "star_ranges": [
+    {
+      "low": 100000,
+      "high": null,
+      "github_total": 146,
+      "read": 146
+    },
+    {
+      "low": 50000,
+      "high": 99999,
+      "github_total": 386,
+      "read": 386
+    },
+    {
+      "low": 37500,
+      "high": 49999,
+      "github_total": 337,
+      "read": 337
+    },
+    {
+      "low": 26372,
+      "high": 37499,
+      "github_total": 674,
+      "read": 674
+    },
+    {
+      "low": 21418,
+      "high": 26371,
+      "github_total": 574,
+      "read": 574
+    },
+    {
+      "low": 16239,
+      "high": 21417,
+      "github_total": 893,
+      "read": 893
+    }
+  ],
+  "repos_list_from": null,
+  "repos_with_workflows": 2291,
+  "workflow_files": 23998,
+  "workflow_files_not_readable": 6,
+  "action_versions": 10811,
   "source": "GitHub REST search + GraphQL API, public repositories only"
 }

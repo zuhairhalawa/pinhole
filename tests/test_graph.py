@@ -38,9 +38,7 @@ def action(key, pinned, runtime, uses=()):
             "runtime": runtime, "uses": list(uses), "secrets": []}
 
 
-@pytest.fixture(scope="module")
-def db(tmp_path_factory):
-    root = tmp_path_factory.mktemp("snap")
+def write_snapshot(root):
     snap = root / "fixture"
     snap.mkdir()
     repos = [
@@ -66,6 +64,13 @@ def db(tmp_path_factory):
         fh.writelines(json.dumps(a) + "\n" for a in actions)
     (snap / "meta.json").write_text(json.dumps(
         {"name": "fixture", "as_of": "now", "collected_at": "2026-01-01T00:00:00Z", "source": "test"}))
+    return snap
+
+
+@pytest.fixture(scope="module")
+def db(tmp_path_factory):
+    root = tmp_path_factory.mktemp("snap")
+    snap = write_snapshot(root)
     store = root / "fixture.rl"
     build.build(snap, store, quiet=True)
     conn = relate.connect(str(store), read_only=True)
@@ -86,9 +91,9 @@ def test_direct_moving_reference_has_depth_one(db):
 def test_summary_counts_pinned_but_exposed(db):
     jobs = Q.one(db, Q.JOB_SUMMARY)
     assert jobs["jobs"] == 3
-    assert jobs["pinned_jobs"] == 1 and jobs["pinned_but_exposed_third_party_jobs"] == 1
+    assert jobs["pinned_jobs"] == 1 and jobs["pinned_but_exposed_jobs"] == 1
     flat = Q.one(db, Q.FLAT_VS_GRAPH)
-    assert flat == {"seen_by_flat_check": 2, "seen_only_by_graph": 1, "inside_third_party_actions": 1, "deepest": 2}
+    assert flat == {"in_the_workflow_file": 2, "deeper": 1, "only_in_other_repositories": 1, "deepest": 2}
     repos = Q.one(db, Q.SUMMARY)
     assert repos["workflows_pinned_repos"] == 0  # app/web has a moving lint action, tool/fetch a moving base
 
@@ -131,3 +136,43 @@ def test_image_owner():
     assert build.image_owner("docker://ghcr.io/ossf/scorecard-action") == "ossf"
     assert build.image_owner("docker://mikefarah/yq") == "mikefarah"
     assert build.image_owner("docker://alpine") == "library"
+
+
+GRAPH_DUMP = {
+    "facts and links": """MATCH (a)-[r]->(b) RETURN labels(a)[0] AS from, coalesce(a.id, a.name) AS a, type(r) AS type,
+        labels(b)[0] AS to, coalesce(b.id, b.name) AS b, r.step AS step, r.line AS line, r.raw AS raw,
+        r.depth AS depth, r.in_own_files AS own, r.in_other_files AS other, r.jobs AS jobs""",
+    "jobs": """MATCH (j:Job) RETURN j.id AS id, j.privileged AS privileged, j.uses_count AS uses,
+        j.direct_moving AS direct, j.own_deep AS own, j.other_deep AS other, j.token AS token""",
+    "repos": """MATCH (r:Repo) RETURN r.name AS name, r.uses_count AS uses, r.direct_moving AS direct,
+        r.own_deep AS own, r.other_deep AS other, r.deep_moving AS deep""",
+}
+
+
+def dump(conn, cypher):
+    return sorted(json.dumps(row, sort_keys=True) for row in Q.rows(conn, cypher))
+
+
+def test_browser_export_only_loads_and_gives_the_same_graph(db, tmp_path):
+    out = tmp_path / "graph.json.gz"
+    build.export_web(write_snapshot(tmp_path), out)
+    with gzip.open(out, "rt") as fh:
+        steps = json.load(fh)["steps"]
+    data_steps = [s for s in steps if not s["cypher"].startswith("CREATE CONSTRAINT")]
+    # The browser is slow at working the links out, so it receives them ready, in batches.
+    recomputed = [s["cypher"][:80] for s in data_steps
+                  if "rows" not in (s["params"] or {}) and not s["cypher"].startswith("CREATE (:Snapshot")]
+    assert recomputed == []
+    browser = relate.connect(":memory:")
+    build.run_plan(browser, [(s["cypher"], s["params"]) for s in steps])
+    for what, cypher in GRAPH_DUMP.items():
+        assert dump(browser, cypher) == dump(db, cypher), what
+
+
+@pytest.mark.parametrize("name, has_later_wave", [("lint/run", False), ("base/core", True)])
+def test_takeover_says_so_when_there_is_no_later_wave(db, capsys, monkeypatch, name, has_later_wave):
+    monkeypatch.setattr(cli, "open_store", lambda path: db)
+    cli.main(["takeover", name])
+    text = capsys.readouterr().out
+    assert ("wave 2: " in text) == has_later_wave
+    assert ("Later waves: no repository outside wave 1 was found" in text) == (not has_later_wave)

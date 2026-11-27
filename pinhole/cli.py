@@ -94,34 +94,30 @@ def cmd_summary(args) -> None:
     lines = [
         f"Snapshot {d['snapshot'].get('name')} (files as of {d['snapshot'].get('as_of')})",
         "",
-        f"Repositories that call at least one action:    {s['repos']}",
-        f"`uses:` lines in their workflow files:          {s['uses']}",
-        f"  written with a moving tag or branch:          {s['moving_uses']} ({pct(s['moving_uses'], s['uses'])})",
+        f"Repositories that call an action or run a job container: {s['repos']}",
+        f"References in their workflow files:                      {s['uses']}",
+        f"  written with a moving tag or branch:                   {s['moving_uses']} "
+        f"({pct(s['moving_uses'], s['uses'])})",
         "",
-        f"A. Repositories whose workflow files pin every reference: {s['workflows_pinned_repos']}",
-        f"   that still run a moving reference deeper:              {s['workflows_pinned_but_exposed_repos']} "
-        f"({pct(s['workflows_pinned_but_exposed_repos'], s['workflows_pinned_repos'])})",
-        "",
-        f"B. Repositories that pin everything in their own files:   {s['all_own_files_pinned_repos']}",
-        f"   (workflow files and their own local actions)",
-        f"   that still run a moving reference inside someone",
-        f"   else's pinned action:                                  {s['all_own_files_pinned_but_exposed_repos']} "
+        "Repositories that pin every reference in their own files",
+        f"(workflow files and their own actions):                  {s['all_own_files_pinned_repos']}",
+        "  ...that still run a moving reference named in another",
+        f"  repository's action or reusable workflow:              {s['all_own_files_pinned_but_exposed_repos']} "
         f"({pct(s['all_own_files_pinned_but_exposed_repos'], s['all_own_files_pinned_repos'])})"
-        f"   <- a check of their own files reports 0",
+        "   <- a check of their own files reports 0",
         f"      through a moving action tag: {k['through_an_action_tag']}, through a moving container image tag: "
         f"{k['through_a_container_image_tag']}, both: {k['through_both']}",
         f"      moving code controlled by a different owner: {o['controlled_by_another_owner']}"
         f"; by one that is also not GitHub itself: {o['controlled_by_another_owner_not_github']}",
         "",
-        f"Jobs whose own `uses:` lines are all pinned:              {j['pinned_jobs']}",
-        f"   that still run a moving reference deeper:              {j['pinned_but_exposed_jobs']} "
+        f"Jobs whose repository gives them only pinned references:  {j['pinned_jobs']}",
+        f"  that still run a moving reference from another repository's file: {j['pinned_but_exposed_jobs']} "
         f"({pct(j['pinned_but_exposed_jobs'], j['pinned_jobs'])})",
-        f"   inside someone else's action:                          {j['pinned_but_exposed_third_party_jobs']}",
-        f"   and the job can read a secret or write with its token: {j['pinned_but_exposed_third_party_privileged_jobs']}",
+        f"  and can read a secret or has a declared write token:    {j['pinned_but_exposed_privileged_jobs']}",
         "",
-        f"(job, moving reference) links a flat check sees (1 hop):  {f['seen_by_flat_check']}",
-        f"links only the graph sees (2 or more hops):               {f['seen_only_by_graph']}"
-        f"   ({f['inside_third_party_actions']} inside someone else's action; deepest: {f['deepest']} hops)",
+        f"(job, moving reference) links in the workflow files:      {f['in_the_workflow_file']}",
+        f"links found only deeper (2 or more hops):                 {f['deeper']}   deepest: {f['deepest']} hops",
+        f"  of those, named only in other repositories' files:      {f['only_in_other_repositories']}",
     ]
     emit(args, d, "\n".join(lines))
 
@@ -165,6 +161,7 @@ def scan_data(db, repo: str, min_depth: int = 1) -> dict[str, Any]:
         "moving": Q.rows(db, Q.SCAN, {"repo": repo, "min_depth": min_depth}),
         "fix_yourself": Q.rows(db, Q.FIXES, {"repo": repo}),
         "fix_upstream": Q.rows(db, Q.UPSTREAM, {"repo": repo}),
+        "unread": Q.rows(db, Q.SCAN_UNREAD, {"repo": repo}) + Q.rows(db, Q.JOB_UNREAD, {"repo": repo}),
     }
 
 
@@ -183,27 +180,33 @@ def cmd_scan(args) -> None:
     deep = [m for m in d["moving"] if m["depth"] > 1]
     lines = [
         f"{info['repo']} at commit {str(info['commit'])[:7]}" + ("  (read live)" if live else ""),
-        f"  {info['uses']} `uses:` lines, {info['direct_moving']} written with a moving reference, "
-        f"{info['deep_moving']} moving references reached only through another action.",
+        f"  {info['uses']} references in workflow files, {info['direct_moving']} of them moving. "
+        f"Deeper moving references: {info['own_deep']} named in this repository's files, "
+        f"{info['other_deep']} only in other repositories' files.",
         "",
     ]
     if not d["moving"]:
-        lines.append("No moving reference found at any depth.")
+        lines.append("No moving reference found." if d["unread"] else "No moving reference found at any depth.")
     if deep:
-        lines.append("HIDDEN: moving references you do not see in your own workflow files")
+        lines.append("DEEPER: moving references that are not written in your workflow files")
         for m in deep:
             flag = "  [job can read secrets or write]" if m["privileged"] else ""
-            flag += "" if m["third_party"] else "  [inside this repository's own action]"
+            flag += "  [named in this repository's own files]" if m["in_own_files"] else ""
             lines.append(f"  {m['workflow']}:{m['line']}  job `{m['job']}`{flag}")
             lines.append("      " + "  ->  ".join(short(p) for p in m["path"]) + f"   ({m['depth']} hops)")
         lines.append("")
     if d["fix_upstream"]:
-        lines.append("Fix needs the action's maintainer (the moving reference is inside their action):")
+        lines.append("Fix needs another repository's maintainer (the moving reference is named in their file):")
         lines.append(table([{**u, "inside": short(u["inside"])} for u in d["fix_upstream"]]))
         lines.append("")
     if d["fix_yourself"] and not args.deep_only:
-        lines.append("Fix yourself: replace the reference with the commit the tag pointed to in this snapshot:")
-        lines.append(table(d["fix_yourself"], ["workflow", "line", "now_written", "pin_to"]))
+        lines.append("Fix yourself: pin to the commit the tag pointed to in this snapshot (images: pin by digest):")
+        lines.append(table(d["fix_yourself"], ["file", "line", "now_written", "pin_to"]))
+    if d["unread"]:
+        lines += ["", f"INCOMPLETE: {len(d['unread'])} item(s) could not be read, so there may be more:",
+                  table([{**u, "reference": short(u["reference"])} for u in d["unread"][:10]])]
+        if len(d["unread"]) > 10:
+            lines.append(f"  ...and {len(d['unread']) - 10} more (use --json to see all)")
     emit(args, d, "\n".join(lines))
     if args.fail_on_moving and d["moving"]:
         sys.exit(1)
@@ -214,10 +217,12 @@ def check_data(db, uses: str) -> dict[str, Any]:
     if not got:
         return {"uses": uses, "known": False}
     first = got[0]
+    unread = Q.rows(db, Q.BRINGS_UNREAD, {"uses": uses})
     return {"uses": first["uses"], "known": True, "pinned": first["pinned"], "runtime": first["runtime"],
             "definition_found": first["definition_found"],
             "brings_moving": [{"moving": r["moving"], "hops": r["hops"], "path": r["path"]}
-                              for r in got if r["moving"]]}
+                              for r in got if r["moving"]],
+            "complete": not unread, "unread": unread}
 
 
 def cmd_check(args) -> None:
@@ -232,8 +237,12 @@ def cmd_check(args) -> None:
         lines.append(f"It brings {len(d['brings_moving'])} moving reference(s) with it:")
         for b in d["brings_moving"]:
             lines.append("  " + "  ->  ".join(short(p) for p in b["path"]))
-    else:
+    elif d["complete"]:
         lines.append("It brings no moving reference with it.")
+    if not d["complete"]:
+        lines.append(f"INCOMPLETE: {len(d['unread'])} reference(s) could not be fully read, so there may be "
+                     "moving references that are not shown:")
+        lines += [f"  {short(u['reference'])}  ({u['why']})" for u in d["unread"][:10]]
     emit(args, d, "\n".join(lines))
 
 
@@ -241,7 +250,8 @@ def takeover_data(db, action: str, limit: int = 15) -> dict[str, Any]:
     info = Q.one(db, Q.ACTION, {"action": action})
     if not info:
         return {"error": f"{action} is not in this snapshot"}
-    cascade = Q.rows(db, Q.CASCADE, {"action": action, "limit": limit})
+    first = (Q.one(db, Q.WAVE_ONE_NAMES, {"action": action}) or {}).get("names") or []
+    cascade = Q.rows(db, Q.CASCADE, {"action": action, "limit": limit, "first_wave": first})
     for c in cascade:
         chain = c["chain"]
         c["proof"] = Q.rows(db, Q.REACH_PROOF, {"a": chain[-2], "b": chain[-1], "limit": 2})
@@ -263,22 +273,25 @@ def cmd_takeover(args) -> None:
         f"If the tags of {a['action']} (publisher {a['publisher']}) were moved to other code:",
         "",
         f"Wave 1: {w['repos']} repositories, {w['jobs']} jobs run a moving reference to it.",
-        f"  {w['privileged_jobs']} of those jobs can read a secret or write with the token.",
-        f"  {w['jobs_reached_only_through_another_action']} jobs reach it only through another action "
-        f"(their own workflow file does not name it).",
+        f"  {w['privileged_jobs']} of those jobs can read a secret or have a declared write token.",
+        f"  {w['jobs_reached_only_through_another_action']} jobs reach a moving reference to it only "
+        f"through another action.",
         "",
         table(d["wave_1_repos"]),
     ]
     if d["later_waves"]:
         lines += ["", "Later waves: actions whose own repository runs it in a privileged job.",
-                  "If that job's access allows a release, their users are reached too."]
+                  "If that job's access allows a release, their users are reached too. "
+                  "(Whether it does is not checked.)"]
         for c in d["later_waves"]:
             lines.append(f"  wave {c['wave']}: {'  ->  '.join(c['chain'])}"
-                         f"   then {c['downstream_repos']} more repositories ({c['downstream_jobs']} jobs)")
+                         f"   then {c['downstream_repos']} repositories not in wave 1 ({c['downstream_jobs']} jobs)")
             for p in c["proof"][:1]:
                 lines.append(f"      proof: {p['repo']} {p['workflow']} job `{p['job']}` "
                              f"(token {p['token']}, secrets: {', '.join(p['secrets']) or 'none'})")
                 lines.append("             " + "  ->  ".join(short(x) for x in p["path"]))
+    else:
+        lines += ["", "Later waves: no repository outside wave 1 was found through a release of another action."]
     emit(args, d, "\n".join(lines))
 
 
@@ -290,7 +303,8 @@ def cmd_hubs(args) -> None:
         "publishers": Q.rows(db, Q.PUBLISHERS, {"limit": args.limit}),
     }
     text = "\n".join([
-        "Moving references inside other actions (one upstream pin removes that hidden path for the repos counted):",
+        "Moving references named in other repositories' actions. If that maintainer pins the line, their next",
+        "release no longer has this path. Users get that when they move to the new release.",
         table(d["hidden_hubs"]), "",
         "Actions most often run by a moving reference, at any depth:",
         table(d["most_trusted_moving_actions"]), "",
@@ -332,7 +346,9 @@ def cmd_backtest(args) -> None:
                      f"secrets: {', '.join(link['secrets']) or 'none'}")
         lines.append("   " + "  ->  ".join(short(x) for x in link["path"]))
     lines += ["", f"Repositories in the sample that ran {backtest.TARGET} by a moving tag: {w['repos']} "
-                  f"({w['jobs']} jobs, {w['privileged_jobs']} with secrets or a write token).",
+                  f"({w['jobs']} jobs, {w['privileged_jobs']} with a secret or a declared write token).",
+              f"{w['repos_naming_it_in_a_workflow']} of them name it in a workflow file. The others reach it "
+              "through another action, read as that action's tag is today.",
               "",
               "Limits: the repository list is the 2026 popularity list; the five repositories from incident",
               "reports were added by hand; actions referenced by tag are read as the tag is today",
