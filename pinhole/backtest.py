@@ -1,13 +1,15 @@
 """Backtest on the March 2025 tj-actions incident.
 
-The 2025-03-10 snapshot holds workflow files as they were before the attack.
+The 2025-03-10 snapshot holds workflow files committed before 10 March 2025.
+The first known malicious tag change was on 11 March.
 The question: starting at reviewdog/action-setup, does the graph reach
 tj-actions/changed-files and the repositories that ran it by a moving tag?
 
-What happened, from public reports (CISA alert of 18 March 2025, and the Wiz
-research blog): tj-actions/changed-files (CVE-2025-30066) was compromised;
-reviewdog/action-setup (CVE-2025-30154) was compromised around the same time,
-and researchers called it the likely way a tj-actions access token was taken.
+What happened, from public reports: tj-actions/changed-files (CVE-2025-30066) was
+compromised. CISA says this was potentially enabled by the compromise of
+reviewdog/action-setup (CVE-2025-30154). Wiz wrote that the reviewdog compromise
+is likely how a tj-actions access token was taken, and that Coinbase confirmed an
+unsuccessful attempt to compromise coinbase/agentkit.
 
 Limits of the backtest, stated in the output as well:
   * The repository list is the 2026 most-starred list (read at March 2025 commits).
@@ -25,7 +27,7 @@ from . import queries as Q
 START = "reviewdog/action-setup"
 MIDDLE = "tj-actions/eslint-changed-files"
 TARGET = "tj-actions/changed-files"
-FIRST_VICTIM = "coinbase/agentkit"
+REPORTED_TARGET = "coinbase/agentkit"
 
 
 def run(db) -> dict[str, Any]:
@@ -36,7 +38,7 @@ def run(db) -> dict[str, Any]:
     links = [
         Q.one(db, Q.PROOF_IN_REPO, {"repo": MIDDLE, "action": START}),
         Q.one(db, Q.PROOF_IN_REPO, {"repo": TARGET, "action": MIDDLE}),
-        Q.one(db, Q.PROOF_IN_REPO, {"repo": FIRST_VICTIM, "action": TARGET}),
+        Q.one(db, Q.PROOF_IN_REPO, {"repo": REPORTED_TARGET, "action": TARGET}),
     ]
     flat = Q.one(db, """
         MATCH (:Repo {name: $repo})-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(:Job)-[:USES]->(v:Version)

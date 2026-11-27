@@ -319,9 +319,9 @@ def cmd_backtest(args) -> None:
     labels = [
         f"1. {backtest.START} is run by a moving tag in {backtest.MIDDLE}'s own CI",
         f"2. {backtest.MIDDLE} is run by a moving tag in {backtest.TARGET}'s own CI",
-        f"3. {backtest.TARGET} is run by a moving tag in {backtest.FIRST_VICTIM}",
+        f"3. {backtest.TARGET} is run by a moving tag in {backtest.REPORTED_TARGET}",
     ]
-    lines = ["Backtest: workflow files as they were on 10 March 2025, before the attack.", "",
+    lines = ["Backtest: workflow files committed before 10 March 2025, that is, before the attack.", "",
              "Graph answer: " + "  ->  ".join(d["chain"]),
              f"{backtest.TARGET}'s own workflow files name {backtest.START} "
              f"{d['start_named_in_target_workflows']} times.", ""]

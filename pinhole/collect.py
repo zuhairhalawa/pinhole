@@ -78,9 +78,20 @@ class Client:
         return self._request(API + path)
 
     def graphql(self, query: str) -> dict[str, Any]:
-        time.sleep(1.0)  # be polite: one GraphQL request a second at most
-        out = self._request(API + "/graphql", json.dumps({"query": query}).encode())
-        return out.get("data") or {}
+        """Run one query. A missing or blocked repository is a normal answer. Any
+        other error would leave silent holes in the data, so ask again, and stop
+        the run if it keeps failing."""
+        body = json.dumps({"query": query}).encode()
+        errors: list[dict[str, Any]] = []
+        for attempt in range(5):
+            time.sleep(1.0)  # be polite: one GraphQL request a second at most
+            out = self._request(API + "/graphql", body)
+            errors = [e for e in out.get("errors") or [] if e.get("type") not in ("NOT_FOUND", "FORBIDDEN")]
+            if not errors and out.get("data") is not None:
+                return out["data"]
+            print(f"  graphql error, retry {attempt + 1}: {str(errors[:1])[:200]}", file=sys.stderr)
+            time.sleep(10 * (attempt + 1))
+        raise RuntimeError(f"GraphQL keeps failing: {str(errors[:2])[:500]}")
 
 
 def _q(text: str) -> str:
@@ -94,29 +105,68 @@ def chunks(items: list, size: int) -> Iterable[list]:
 
 # ---------------------------------------------------------------- repo list
 
-def top_repos(client: Client, count: int) -> list[dict[str, Any]]:
-    """Most-starred public, non-archived repositories."""
+def _search(client: Client, query: str, page: int) -> dict[str, Any]:
+    """One search page. GitHub may answer with partial results after a timeout and
+    mark them `incomplete_results`, so ask again until the page is whole."""
+    q = urllib.parse.quote(query)
+    data: dict[str, Any] = {}
+    for attempt in range(6):
+        data = client.rest(f"/search/repositories?q={q}&sort=stars&order=desc&per_page=100&page={page}")
+        time.sleep(7)  # stay far below the search limit of 30 requests a minute
+        expected = min(100, max(0, min(data.get("total_count", 0), 1000) - 100 * (page - 1)))
+        if not data.get("incomplete_results") and len(data.get("items", [])) >= expected - 2:
+            return data
+        print(f"  partial search page, retry {attempt + 1}", file=sys.stderr)
+    return data
+
+
+def _band(client: Client, low: int, high: int | None) -> tuple[list[dict[str, Any]], int] | None:
+    """Every repository with low <= stars <= high, or None if there are over 1,000
+    (the most the search API will page through)."""
+    stars_q = f"stars:{low}..{high}" if high else f"stars:>={low}"
+    query = f"{stars_q} archived:false"
+    first = _search(client, query, 1)
+    total = first.get("total_count", 0)
+    if total > 1000:
+        return None
+    items = list(first.get("items", []))
+    for page in range(2, (total + 99) // 100 + 1):
+        items.extend(_search(client, query, page).get("items", []))
+    return items, total
+
+
+def top_repos(client: Client, count: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The `count` most-starred public, non-archived repositories.
+
+    The search API returns at most 1,000 results per query, so this walks down in
+    star ranges. Each range is read completely and compared with GitHub's own
+    total for it. A short range stops the run, so a gap cannot pass unseen.
+    """
     seen: dict[str, dict[str, Any]] = {}
-    upper: int | None = None
+    bands: list[dict[str, Any]] = []
+    high: int | None = None
+    low = 100_000
     while len(seen) < count:
-        stars_q = f"stars:<={upper}" if upper else "stars:>1000"
-        before = len(seen)
-        last = None
-        for page in range(1, 11):
-            q = urllib.parse.quote(f"{stars_q} archived:false")
-            data = client.rest(f"/search/repositories?q={q}&sort=stars&order=desc&per_page=100&page={page}")
-            time.sleep(7)  # stay far below the search limit of 30 requests a minute
-            items = data.get("items", [])
-            for it in items:
-                seen.setdefault(it["full_name"], {"repo": it["full_name"], "stars": it["stargazers_count"]})
-                last = it["stargazers_count"]
-            if len(items) < 100 or len(seen) >= count:
-                break
-        print(f"  repo list: {len(seen)}", file=sys.stderr)
-        if last is None or len(seen) == before:
-            break
-        upper = last
-    return sorted(seen.values(), key=lambda r: -r["stars"])[:count]
+        got = _band(client, low, high)
+        if got is None:  # too wide: raise the lower edge
+            if high is not None and low >= high:
+                raise RuntimeError(f"more than 1,000 repositories with exactly {low} stars")
+            low = (low + high + 1) // 2 if high is not None else low * 2
+            continue
+        items, total = got
+        unique = {it["full_name"]: it for it in items}
+        if len(unique) < total * 0.98 - 2:
+            raise RuntimeError(f"stars {low}..{high}: read {len(unique)} of {total} repositories")
+        for name, it in unique.items():
+            seen.setdefault(name, {"repo": name, "stars": it["stargazers_count"]})
+        bands.append({"low": low, "high": high, "github_total": total, "read": len(unique)})
+        print(f"  stars {low}..{high or 'max'}: {len(unique)}/{total}, list {len(seen)}", file=sys.stderr)
+        high = low - 1
+        # aim for about 600 repositories in the next range
+        width = max(1, int((bands[-1]["high"] or low * 2) - low + 1))
+        low = max(1, high - max(1, int(width * min(2.0, 600 / max(total, 1)))))
+    ordered = sorted(seen.values(), key=lambda r: (-r["stars"], r["repo"].lower()))
+    return ordered[:count], bands
 
 
 # ---------------------------------------------------------------- commits
@@ -296,10 +346,13 @@ def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root
     snapshot (its repo-list.json) instead of asking the search API again."""
     client = Client()
     print(f"collecting snapshot '{name}' (repos={count}, as_of={as_of or 'now'})", file=sys.stderr)
+    bands: list[dict[str, Any]] = []
     if repos_from:
         repos = json.loads((repos_from / "repo-list.json").read_text())[:count or None]
+    elif count:
+        repos, bands = top_repos(client, count)
     else:
-        repos = top_repos(client, count) if count else []
+        repos = []
     repo_list = [{"repo": r["repo"], "stars": r["stars"]} for r in repos]
     if local_root:
         repos.append(local_repo(local_root, local_name or local_root.resolve().name))
@@ -350,6 +403,10 @@ def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root
         "collected_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "requested_repos": count,
         "extra_repos": extra,
+        "listed_repos": len(repo_list),
+        "min_stars_listed": min((r["stars"] for r in repo_list), default=None),
+        "star_ranges": bands,
+        "repos_list_from": repos_from.name if repos_from else None,
         "repos_with_workflows": len(repos),
         "action_versions": len(actions),
         "source": "GitHub REST search + GraphQL API, public repositories only",

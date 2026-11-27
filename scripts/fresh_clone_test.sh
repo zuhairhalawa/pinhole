@@ -6,7 +6,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 git clone -q "$src" "$tmp/pinhole"
 cd "$tmp/pinhole"
-python3 -m venv .venv
+"${PYTHON:-python3}" -m venv .venv
+.venv/bin/python --version
 .venv/bin/pip install -q -e ".[dev,mcp]"
 .venv/bin/pytest -q
 .venv/bin/pinhole summary
