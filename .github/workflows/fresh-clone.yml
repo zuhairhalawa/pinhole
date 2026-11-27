@@ -1,0 +1,33 @@
+name: fresh clone
+
+# Proves that a clean machine can install Pinhole, rebuild the store from the
+# committed snapshot and get the same numbers. Every action is pinned to a commit.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,mcp]"
+      - run: pytest -q
+      - name: Query the committed store
+        run: pinhole summary
+      - name: Rebuild the store from the snapshot and compare the numbers
+        run: |
+          pinhole --json summary > committed.json
+          pinhole --store /tmp/rebuilt.rl build
+          pinhole --store /tmp/rebuilt.rl --json summary > rebuilt.json
+          diff committed.json rebuilt.json
+      - name: Scan this repository's own workflow, at any depth
+        run: pinhole scan --path . --fail-on-moving
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

@@ -29,6 +29,7 @@ from . import parse
 
 API = "https://api.github.com"
 MAX_DEPTH = 6
+LOCAL_REF = "WORKDIR"  # marks files read from a local folder instead of a commit
 BLOB = "... on Blob { text isTruncated }"
 
 
@@ -193,8 +194,51 @@ def _candidates(item: dict[str, Any]) -> list[str]:
     return [f"{ref}:{base}action.yml", f"{ref}:{base}action.yaml", f"{ref}:{base}Dockerfile"]
 
 
-def fetch_actions(client: Client, todo: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _record(it: dict[str, Any], resolved: str | None, texts: list[tuple[str, str | None]]) -> dict[str, Any]:
+    """Build the fact record for one action or reusable workflow from its file text."""
+    rec = {
+        "key": it["key"], "name": it["name"], "repo": it["repo"], "path": it["path"],
+        "ref": it["ref"], "pinned": it["pinned"], "local": it.get("local", False),
+        "kind": "reusable" if it["reusable"] else "action",
+        "resolved": resolved,
+        "found": False, "runtime": "unknown", "uses": [], "secrets": [],
+    }
+    for expr, text in texts:
+        if not text:
+            continue
+        if expr.endswith("Dockerfile"):
+            rec.update(found=True, runtime="docker")
+            break
+        if it["reusable"]:
+            facts = parse.parse_workflow(text)
+            if facts:
+                uses, secrets = [], set()
+                for job in facts["jobs"]:
+                    uses.extend(job["uses"])
+                    secrets.update(job["secrets"])
+                rec.update(found=True, runtime="workflow", uses=uses, secrets=sorted(secrets))
+        else:
+            facts = parse.parse_action(text)
+            if facts:
+                rec.update(found=True, runtime=facts["runtime"], uses=facts["uses"])
+        if rec["found"]:
+            break
+    return rec
+
+
+def _read_local(root: Path, expr: str) -> str | None:
+    path = (root / expr.split(":", 1)[1]).resolve()
+    if root.resolve() not in path.parents or not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def fetch_actions(client: Client, todo: list[dict[str, Any]], local_root: Path | None = None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
+    if local_root:
+        for it in [t for t in todo if t.get("local") and t["ref"] == LOCAL_REF]:
+            out[it["key"]] = _record(it, None, [(e, _read_local(local_root, e)) for e in _candidates(it)])
+        todo = [t for t in todo if t["key"] not in out]
     for batch in chunks(todo, 25):
         parts = []
         for i, it in enumerate(batch):
@@ -207,35 +251,9 @@ def fetch_actions(client: Client, todo: list[dict[str, Any]]) -> dict[str, dict[
         for i, it in enumerate(batch):
             node = data.get(f"a{i}") or {}
             sha = node.get("sha") or {}
-            rec = {
-                "key": it["key"], "name": it["name"], "repo": it["repo"], "path": it["path"],
-                "ref": it["ref"], "pinned": it["pinned"], "local": it.get("local", False),
-                "kind": "reusable" if it["reusable"] else "action",
-                "resolved": (sha.get("target") or {}).get("oid") or sha.get("oid"),
-                "found": False, "runtime": "unknown", "uses": [], "secrets": [],
-            }
-            cands = _candidates(it)
-            for j, expr in enumerate(cands):
-                text = (node.get(f"f{j}") or {}).get("text")
-                if not text:
-                    continue
-                if expr.endswith("Dockerfile"):
-                    rec.update(found=True, runtime="docker")
-                    break
-                if it["reusable"]:
-                    facts = parse.parse_workflow(text)
-                    if facts:
-                        uses, secrets = [], set()
-                        for job in facts["jobs"]:
-                            uses.extend(job["uses"])
-                            secrets.update(job["secrets"])
-                        rec.update(found=True, runtime="workflow", uses=uses, secrets=sorted(secrets))
-                else:
-                    facts = parse.parse_action(text)
-                    if facts:
-                        rec.update(found=True, runtime=facts["runtime"], uses=facts["uses"])
-                if rec["found"]:
-                    break
+            resolved = (sha.get("target") or {}).get("oid") or sha.get("oid")
+            texts = [(expr, (node.get(f"f{j}") or {}).get("text")) for j, expr in enumerate(_candidates(it))]
+            rec = _record(it, resolved, texts)
             out[it["key"]] = rec
     return out
 
@@ -258,8 +276,22 @@ def _item_for(use: dict[str, Any], host_repo: str, host_ref: str, remote: bool) 
     return None  # docker images are leaves
 
 
+def local_repo(root: Path, name: str) -> dict[str, Any]:
+    """Workflow facts of a folder on disk (your own checkout)."""
+    workflows = []
+    wf_dir = root / ".github" / "workflows"
+    for path in sorted(wf_dir.glob("*.y*ml")) if wf_dir.is_dir() else []:
+        facts = parse.parse_workflow(path.read_text(encoding="utf-8", errors="replace"))
+        if facts:
+            facts["path"] = f".github/workflows/{path.name}"
+            workflows.append(facts)
+    return {"repo": name if "/" in name else f"local/{name}", "stars": 0, "oid": LOCAL_REF,
+            "committed": None, "workflows": workflows}
+
+
 def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root: Path,
-            repos_from: Path | None = None) -> Path:
+            repos_from: Path | None = None, local_root: Path | None = None,
+            local_name: str | None = None) -> Path:
     """Take one snapshot. `repos_from` reuses the repository list of an earlier
     snapshot (its repo-list.json) instead of asking the search API again."""
     client = Client()
@@ -269,12 +301,15 @@ def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root
     else:
         repos = top_repos(client, count) if count else []
     repo_list = [{"repo": r["repo"], "stars": r["stars"]} for r in repos]
+    if local_root:
+        repos.append(local_repo(local_root, local_name or local_root.resolve().name))
     known = {r["repo"].lower() for r in repos}
     for full in extra:
         if full.lower() not in known:
             repos.append({"repo": full, "stars": 0, "extra": True})
-    resolve_commits(client, repos, as_of)
-    fetch_workflows(client, repos)
+    remote = [r for r in repos if r.get("oid") != LOCAL_REF]
+    resolve_commits(client, remote, as_of)
+    fetch_workflows(client, remote)
     repos = [r for r in repos if r.get("workflows")]
     print(f"  {len(repos)} repos have workflow files", file=sys.stderr)
 
@@ -291,7 +326,7 @@ def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root
     while frontier and depth < MAX_DEPTH:
         depth += 1
         print(f"  actions depth {depth}: {len(frontier)} to read", file=sys.stderr)
-        got = fetch_actions(client, list(frontier.values()))
+        got = fetch_actions(client, list(frontier.values()), local_root)
         actions.update(got)
         nxt: dict[str, dict[str, Any]] = {}
         for rec in got.values():

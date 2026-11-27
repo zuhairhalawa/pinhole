@@ -2,6 +2,7 @@
 
   pinhole summary                      headline numbers of the committed store
   pinhole scan OWNER/REPO              moving references a repo runs, with proof paths
+  pinhole scan --path .                the same for a folder on disk (use --fail-on-moving in CI)
   pinhole check OWNER/ACTION@REF       what one reference brings with it
   pinhole takeover OWNER/ACTION        who is reached if this action's tags are moved
   pinhole hubs                         nested moving references that reach the most repos
@@ -125,6 +126,19 @@ def _ensure_repo(args, repo: str):
     return relate.connect(str(tmp / "live.rl"), read_only=True), True
 
 
+def _local_store(path: Path):
+    """Read the workflow files of a folder on disk into a temporary store."""
+    from . import build, collect
+    tmp = Path(tempfile.mkdtemp(prefix="pinhole-"))
+    snap = collect.collect("local", 0, None, [], tmp, local_root=path)
+    build.build(snap, tmp / "local.rl", quiet=True)
+    db = relate.connect(str(tmp / "local.rl"), read_only=True)
+    name = Q.one(db, "MATCH (r:Repo {commit: 'WORKDIR'}) RETURN r.name AS name")
+    if not name:
+        sys.exit(f"No workflow files found under {path}/.github/workflows")
+    return db, name["name"]
+
+
 def scan_data(db, repo: str, min_depth: int = 1) -> dict[str, Any]:
     info = Q.one(db, Q.REPO, {"repo": repo})
     if not info:
@@ -138,7 +152,13 @@ def scan_data(db, repo: str, min_depth: int = 1) -> dict[str, Any]:
 
 
 def cmd_scan(args) -> None:
-    db, live = _ensure_repo(args, args.repo)
+    if args.path:
+        db, args.repo = _local_store(args.path)
+        live = True
+    elif args.repo:
+        db, live = _ensure_repo(args, args.repo)
+    else:
+        sys.exit("Give OWNER/REPO or --path FOLDER.")
     d = scan_data(db, args.repo, 2 if args.deep_only else 1)
     if "error" in d:
         sys.exit(d["error"])
@@ -167,6 +187,8 @@ def cmd_scan(args) -> None:
         lines.append("Fix yourself: replace the reference with the commit the tag pointed to in this snapshot:")
         lines.append(table(d["fix_yourself"], ["workflow", "line", "now_written", "pin_to"]))
     emit(args, d, "\n".join(lines))
+    if args.fail_on_moving and d["moving"]:
+        sys.exit(1)
 
 
 def check_data(db, uses: str) -> dict[str, Any]:
@@ -297,7 +319,9 @@ def main(argv: list[str] | None = None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("summary").set_defaults(fn=cmd_summary)
-    p = sub.add_parser("scan"); p.add_argument("repo"); p.add_argument("--deep-only", action="store_true")
+    p = sub.add_parser("scan"); p.add_argument("repo", nargs="?"); p.add_argument("--deep-only", action="store_true")
+    p.add_argument("--path", type=Path, help="scan the workflow files of a folder on disk")
+    p.add_argument("--fail-on-moving", action="store_true", help="exit with 1 if any moving reference is found (for CI)")
     p.add_argument("--live", action="store_true", help="read the repo from GitHub even if it is in the store")
     p.set_defaults(fn=cmd_scan)
     p = sub.add_parser("check"); p.add_argument("uses"); p.set_defaults(fn=cmd_check)
