@@ -1,0 +1,260 @@
+// Pinhole web demo. All answers come from Cypher run by Relate (WebAssembly) in a worker.
+// queries.json is generated from pinhole/queries.py, so the page, the CLI and the
+// MCP server run the same query text.
+
+const $ = (id) => document.getElementById(id);
+const worker = new Worker("worker.js", { type: "module" });
+const pending = new Map();
+let nextId = 1;
+let Q = {};
+
+function query(cypher, params) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ type: "query", id, cypher, params: params || null });
+  });
+}
+
+worker.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.type === "progress") {
+    $("engine").textContent = m.text;
+    $("barfill").style.width = `${Math.round((100 * m.done) / m.total)}%`;
+  } else if (m.type === "ready") {
+    $("bar").classList.add("done");
+    $("engine").textContent =
+      `Relate is running in this tab (WebAssembly). Snapshot ${m.snapshot}: ` +
+      `${m.nodes.toLocaleString()} nodes, ${m.rels.toLocaleString()} relationships, loaded in ${(m.ms / 1000).toFixed(1)} s. No server.`;
+    start();
+  } else if (m.type === "fatal") {
+    $("engine").replaceChildren(el("span", { class: "err" }, `Could not start: ${m.error}`));
+  } else if (m.type === "result") {
+    const p = pending.get(m.id);
+    pending.delete(m.id);
+    if (m.error) p.reject(new Error(m.error));
+    else p.resolve(m);
+  }
+};
+
+// ------------------------------------------------------------------ helpers
+
+function el(tag, attrs, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null) continue;
+    node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return node;
+}
+
+const pct = (a, b) => (b ? `${((100 * a) / b).toFixed(1)}%` : "n/a");
+const num = (n) => Number(n || 0).toLocaleString();
+
+function short(id) {
+  const at = id.lastIndexOf("@");
+  if (at < 0) return id;
+  const ref = id.slice(at + 1);
+  return /^[0-9a-f]{40}$/.test(ref) ? `${id.slice(0, at)}@${ref.slice(0, 7)}` : id;
+}
+const isPinned = (id) => /@[0-9a-f]{40}$/.test(id) || /@sha256:[0-9a-f]{64}$/.test(id);
+
+function showQuery(name, params) {
+  const text = Q[name].trim() + (params ? `\n\n// parameters: ${JSON.stringify(params)}` : "");
+  return el("details", { class: "q" }, el("summary", {}, "Show the Cypher"), el("pre", {}, text));
+}
+
+function table(rows, columns, numeric = []) {
+  if (!rows.length) return el("p", { class: "muted" }, "No rows.");
+  columns = columns || Object.keys(rows[0]);
+  const cell = (v) => (v == null ? "–" : Array.isArray(v) ? v.map((x) => short(String(x))).join("  →  ") : typeof v === "number" ? num(v) : typeof v === "boolean" ? (v ? "yes" : "no") : short(String(v)));
+  return el("div", { class: "scroll" },
+    el("table", {},
+      el("thead", {}, el("tr", {}, columns.map((c) => el("th", { class: numeric.includes(c) ? "n" : "" }, c.replaceAll("_", " "))))),
+      el("tbody", {}, rows.map((r) => el("tr", {}, columns.map((c) => el("td", { class: numeric.includes(c) ? "n" : "" }, cell(r[c]))))))));
+}
+
+function pathView(jobLabel, ids) {
+  const parts = [el("div", { class: "node job" }, el("small", {}, "job"), jobLabel)];
+  for (const id of ids) {
+    parts.push(el("span", { class: "arrow", "aria-hidden": "true" }, "→"));
+    const pinned = isPinned(id);
+    parts.push(el("div", { class: `node ${pinned ? "pinned" : "moving"}` },
+      el("small", {}, pinned ? "pinned to a commit" : "moving tag or branch"), short(id)));
+  }
+  return el("div", { class: "path" }, parts);
+}
+
+function chips(target, values, onPick) {
+  target.replaceChildren(...values.map((v) => el("button", { type: "button", onclick: () => onPick(v) }, v)));
+}
+
+async function guard(out, fn) {
+  out.replaceChildren(el("p", { class: "muted" }, "Running…"));
+  try {
+    out.replaceChildren(...(await fn()).flat().filter(Boolean));
+  } catch (err) {
+    out.replaceChildren(el("p", { class: "err" }, err.message));
+  }
+}
+
+// ------------------------------------------------------------------ views
+
+async function numbers() {
+  const [s, j, f] = await Promise.all([query(Q.SUMMARY), query(Q.JOB_SUMMARY), query(Q.FLAT_VS_GRAPH)]);
+  const r = s.rows[0], jr = j.rows[0], fr = f.rows[0];
+  const card = (big, text, hot) => el("div", { class: `num${hot ? " hot" : ""}` }, el("b", {}, big), el("span", {}, text));
+  $("numbers").replaceChildren(
+    card(num(r.repos), "repositories that call at least one action"),
+    card(pct(r.moving_uses, r.uses), `of ${num(r.uses)} “uses:” lines point at a moving tag or branch`),
+    card(pct(r.pinned_but_exposed_repos, r.fully_pinned_repos),
+      `of the ${num(r.fully_pinned_repos)} repositories that pin every direct reference still run moving code deeper. A flat file check reports 0.`, true),
+    card(num(fr.seen_only_by_graph), `job-to-moving-reference links are 2 or more hops away (deepest: ${fr.deepest}). ${num(jr.pinned_but_exposed_privileged_jobs)} fully pinned jobs with secrets or a write token are among them.`, true));
+}
+
+function scan(repo) {
+  $("scan-input").value = repo;
+  return guard($("scan-out"), async () => {
+    const info = (await query(Q.REPO, { repo })).rows[0];
+    if (!info) return [el("p", { class: "err" }, `${repo} is not in this snapshot. Run "pinhole scan ${repo}" on your machine to read it live.`)];
+    const p = { repo, min_depth: 1 };
+    const [moving, fixes, upstream] = await Promise.all([query(Q.SCAN, p), query(Q.FIXES, { repo }), query(Q.UPSTREAM, { repo })]);
+    const deep = moving.rows.filter((m) => m.depth > 1);
+    const out = [
+      el("p", { class: "lead" }, el("b", {}, info.repo), ` at commit ${String(info.commit).slice(0, 7)}: ${num(info.uses)} “uses:” lines, `,
+        `${num(info.direct_moving)} written with a moving reference, `,
+        el("b", {}, `${num(info.deep_moving)} moving references reached only through another action.`)),
+    ];
+    if (deep.length) {
+      out.push(el("h2", {}, "Hidden: not visible in the repository's own workflow files"));
+      for (const m of deep.slice(0, 40)) {
+        out.push(el("div", { class: "card" },
+          el("div", { class: "where" }, `${m.workflow}:${m.line}`, m.privileged ? el("span", { class: "badge" }, "can read secrets or write") : null,
+            ` · ${m.depth} hops`),
+          pathView(m.job, m.path)));
+      }
+      if (deep.length > 40) out.push(el("p", { class: "muted" }, `…and ${deep.length - 40} more.`));
+      out.push(showQuery("SCAN", p));
+    } else {
+      out.push(el("p", {}, "No moving reference is hidden behind another action here."));
+    }
+    if (upstream.rows.length) {
+      out.push(el("h2", {}, "Needs the action's maintainer to fix"), table(upstream.rows, null, ["line", "jobs"]), showQuery("UPSTREAM", { repo }));
+    }
+    if (fixes.rows.length) {
+      out.push(el("h2", {}, "Can be fixed in this repository: write the commit instead of the tag"),
+        table(fixes.rows.slice(0, 60), ["workflow", "line", "now_written", "pin_to"], ["line"]), showQuery("FIXES", { repo }));
+    }
+    return out;
+  });
+}
+
+function takeover(action) {
+  $("takeover-input").value = action;
+  return guard($("takeover-out"), async () => {
+    const info = (await query(Q.ACTION, { action })).rows[0];
+    if (!info) return [el("p", { class: "err" }, `${action} is not in this snapshot.`)];
+    const p = { action, limit: 12 };
+    const [direct, repos, cascade] = await Promise.all([query(Q.TAKEOVER_DIRECT, { action }), query(Q.TAKEOVER_REPOS, p), query(Q.CASCADE, p)]);
+    const w = direct.rows[0];
+    const out = [
+      el("p", { class: "lead" }, "If the tags of ", el("b", {}, info.action), ` (publisher ${info.publisher}) were moved to other code:`),
+      el("h2", {}, `Wave 1: ${num(w.repos)} repositories, ${num(w.jobs)} jobs`),
+      el("p", {}, `${num(w.privileged_jobs)} of those jobs can read a secret or write with the token. `,
+        el("b", {}, `${num(w.jobs_reached_only_through_another_action)} jobs reach it only through another action`),
+        ": their own workflow file does not name it."),
+      table(repos.rows, null, ["stars", "jobs", "privileged_jobs", "nearest_depth"]),
+      showQuery("TAKEOVER_REPOS", p),
+    ];
+    if (cascade.rows.length) {
+      out.push(el("h2", {}, "Later waves: actions whose own repository runs it in a privileged job"),
+        el("p", { class: "muted" }, "If that job's access allows a release, the users of that action are reached too. This is how the March 2025 tj-actions incident spread."));
+      for (const c of cascade.rows) {
+        const proof = (await query(Q.REACH_PROOF, { a: c.chain[c.chain.length - 2], b: c.chain[c.chain.length - 1], limit: 1 })).rows[0];
+        const chain = [];
+        c.chain.forEach((name, i) => { if (i) chain.push(el("span", { class: "arrow" }, "→")); chain.push(el("div", { class: "node action" }, el("small", {}, i ? `wave ${i + 1}` : "start"), name)); });
+        out.push(el("div", { class: "card" },
+          el("div", { class: "where" }, `then ${num(c.downstream_repos)} more repositories, ${num(c.downstream_jobs)} jobs`),
+          el("div", { class: "path" }, chain),
+          proof ? el("div", { class: "where", style: "margin-top:10px" }, `proof: ${proof.repo} ${proof.workflow} (token ${proof.token}; secrets: ${proof.secrets.join(", ") || "none"})`) : null,
+          proof ? pathView(proof.job, proof.path) : null));
+      }
+      out.push(showQuery("CASCADE", p));
+    }
+    return out;
+  });
+}
+
+function hubs() {
+  return guard($("hubs-out"), async () => {
+    const p = { limit: 15 };
+    const [h, t, pub] = await Promise.all([query(Q.HIDDEN_HUBS, p), query(Q.MOST_TRUSTED, p), query(Q.PUBLISHERS, p)]);
+    return [
+      el("h2", {}, "Moving references inside other actions"),
+      el("p", { class: "muted" }, "One pin by the maintainer of the left-hand action clears every repository below it."),
+      table(h.rows, null, ["jobs", "repos"]), showQuery("HIDDEN_HUBS", p),
+      el("h2", {}, "Actions most often run by a moving reference, at any depth"),
+      table(t.rows, null, ["repos", "jobs", "privileged_jobs"]), showQuery("MOST_TRUSTED", p),
+      el("h2", {}, "Publishers whose tags the most repositories follow"),
+      table(pub.rows, null, ["actions", "repos", "privileged_jobs"]), showQuery("PUBLISHERS", p),
+    ];
+  });
+}
+
+const EXAMPLES = {
+  "Deepest chains": "MATCH (j:Job)-[m:RUNS_MOVING]->(v:Version)\nWHERE m.depth >= 3\nMATCH p = SHORTEST 1 (j)-[:USES]->+(v)\nRETURN j.id AS job, [n IN nodes(p)[1..] | n.id] AS path, m.depth AS depth\nORDER BY depth DESC LIMIT 10",
+  "What is in the graph": "MATCH (n) RETURN labels(n)[0] AS label, count(*) AS count ORDER BY count DESC",
+  "Relationship types": "MATCH ()-[r]->() RETURN type(r) AS type, count(*) AS count ORDER BY count DESC",
+  "Composite actions with the most moving references inside": "MATCH (a:Action)<-[:VERSION_OF]-(v:Version)-[:USES]->(m:Version {pinned: false})\nRETURN a.name AS action, count(DISTINCT m) AS moving_inside\nORDER BY moving_inside DESC LIMIT 15",
+  "Takeover chains of length 2": "MATCH p = (a:Action)-[:CAN_REACH]->(b:Action)-[:CAN_REACH]->(c:Action)\nWHERE a <> c\nRETURN a.name, b.name, c.name LIMIT 15",
+};
+
+function cypher() {
+  return guard($("cypher-out"), async () => {
+    const res = await query($("cypher-input").value);
+    return [el("p", { class: "muted" }, `${res.rows.length} rows in ${res.ms.toFixed(1)} ms`), table(res.rows.slice(0, 200))];
+  });
+}
+
+// ------------------------------------------------------------------ start
+
+async function start() {
+  $("main").hidden = false;
+  await numbers();
+  const hidden = await query("MATCH (r:Repo) WHERE r.deep_moving > 0 RETURN r.name AS name ORDER BY r.direct_moving = 0 DESC, r.stars DESC LIMIT 8");
+  chips($("scan-chips"), hidden.rows.map((r) => r.name), scan);
+  const all = await query("MATCH (r:Repo) WHERE r.uses_count > 0 RETURN r.name AS name ORDER BY r.stars DESC");
+  $("repo-list").replaceChildren(...all.rows.map((r) => el("option", { value: r.name })));
+  const acts = await query(Q.MOST_TRUSTED, { limit: 400 });
+  $("action-list").replaceChildren(...acts.rows.map((r) => el("option", { value: r.action })));
+  const casc = await query("MATCH (a:Action)-[:CAN_REACH]->(b:Action) WITH a, count(b) AS reach ORDER BY reach DESC LIMIT 6 RETURN a.name AS name");
+  chips($("takeover-chips"), casc.rows.map((r) => r.name), takeover);
+
+  $("scan-form").addEventListener("submit", (e) => { e.preventDefault(); const v = $("scan-input").value.trim(); if (v) scan(v); });
+  $("takeover-form").addEventListener("submit", (e) => { e.preventDefault(); const v = $("takeover-input").value.trim(); if (v) takeover(v); });
+  $("cypher-form").addEventListener("submit", (e) => { e.preventDefault(); cypher(); });
+  const sel = $("cypher-examples");
+  sel.replaceChildren(...Object.keys(EXAMPLES).map((k) => el("option", {}, k)));
+  sel.addEventListener("change", () => { $("cypher-input").value = EXAMPLES[sel.value]; cypher(); });
+  $("cypher-input").value = EXAMPLES[sel.value];
+
+  let hubsLoaded = false;
+  for (const tab of document.querySelectorAll(".tabs button")) {
+    tab.addEventListener("click", () => {
+      for (const t of document.querySelectorAll(".tabs button")) t.setAttribute("aria-selected", String(t === tab));
+      for (const p of document.querySelectorAll(".panel")) p.hidden = p.id !== `tab-${tab.dataset.tab}`;
+      if (tab.dataset.tab === "hubs" && !hubsLoaded) { hubsLoaded = true; hubs(); }
+    });
+  }
+  if (hidden.rows.length) scan(hidden.rows[0].name);
+}
+
+(async () => {
+  Q = await (await fetch("queries.json")).json();
+  worker.postMessage({ type: "load", url: "data/graph.json.gz" });
+})();

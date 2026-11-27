@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pinhole: the moving code behind pinned GitHub Actions</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"></span>
+    <h1>Pinhole</h1>
+  </div>
+  <p class="tag">You pinned every action. Your workflow still runs code that someone else can change.</p>
+  <p class="engine" id="engine">Starting Relate in this browser tab…</p>
+  <div class="bar" id="bar"><div id="barfill"></div></div>
+</header>
+
+<main id="main" hidden>
+  <section class="numbers" id="numbers" aria-label="Headline numbers"></section>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="scan" aria-selected="true">Scan a repository</button>
+    <button role="tab" data-tab="takeover">If an action is taken over</button>
+    <button role="tab" data-tab="hubs">Where one fix helps most</button>
+    <button role="tab" data-tab="cypher">Ask in Cypher</button>
+  </nav>
+
+  <section class="panel" id="tab-scan">
+    <form id="scan-form" class="ask">
+      <label for="scan-input">Repository in the snapshot</label>
+      <div class="row">
+        <input id="scan-input" list="repo-list" placeholder="owner/repo" autocomplete="off" spellcheck="false">
+        <datalist id="repo-list"></datalist>
+        <button type="submit">Scan</button>
+      </div>
+      <p class="hint">Try one of these. Each pins its direct references, or most of them, and still runs moving code deeper:</p>
+      <div class="chips" id="scan-chips"></div>
+    </form>
+    <div id="scan-out"></div>
+  </section>
+
+  <section class="panel" id="tab-takeover" hidden>
+    <form id="takeover-form" class="ask">
+      <label for="takeover-input">Action</label>
+      <div class="row">
+        <input id="takeover-input" list="action-list" placeholder="owner/action" autocomplete="off" spellcheck="false">
+        <datalist id="action-list"></datalist>
+        <button type="submit">Trace</button>
+      </div>
+      <div class="chips" id="takeover-chips"></div>
+    </form>
+    <div id="takeover-out"></div>
+  </section>
+
+  <section class="panel" id="tab-hubs" hidden>
+    <div id="hubs-out"></div>
+  </section>
+
+  <section class="panel" id="tab-cypher" hidden>
+    <form id="cypher-form" class="ask">
+      <label for="cypher-input">Cypher, run by Relate in this tab</label>
+      <textarea id="cypher-input" rows="6" spellcheck="false"></textarea>
+      <div class="row">
+        <button type="submit">Run</button>
+        <select id="cypher-examples" aria-label="Example queries"></select>
+      </div>
+    </form>
+    <div id="cypher-out"></div>
+  </section>
+</main>
+
+<footer>
+  <p>Data: public workflow files of the most-starred GitHub repositories, read at one fixed commit each.
+  A moving reference is a fact about a file, not a flaw report. Built on
+  <a href="https://github.com/relatedb/relate">Relate</a>, running here as WebAssembly. Nothing is sent to a server.</p>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

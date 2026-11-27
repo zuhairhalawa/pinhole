@@ -1,0 +1,326 @@
+"""Collect a snapshot of public GitHub Actions workflow facts.
+
+Reads only public files through the GitHub API:
+  1. the most-starred public repositories (search API),
+  2. their workflow files at one exact commit (GraphQL),
+  3. every action and reusable workflow those files call, and what those call,
+     until nothing new is found.
+
+The result is a small set of gzip JSON-lines files in data/snapshot/<name>/.
+The graph is built from that snapshot (see build.py), so a judge can rebuild
+the store offline, without a token.
+"""
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import parse
+
+API = "https://api.github.com"
+MAX_DEPTH = 6
+BLOB = "... on Blob { text isTruncated }"
+
+
+def token() -> str:
+    for var in ("GITHUB_TOKEN", "GH_TOKEN"):
+        if os.environ.get(var):
+            return os.environ[var]
+    try:
+        out = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, check=True)
+        return out.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        sys.exit("Set GITHUB_TOKEN (any token; only public data is read) or log in with `gh auth login`.")
+
+
+class Client:
+    def __init__(self) -> None:
+        self.tok = token()
+        self.calls = 0
+
+    def _request(self, url: str, body: bytes | None = None) -> Any:
+        headers = {
+            "Authorization": f"Bearer {self.tok}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "pinhole-collector",
+        }
+        for attempt in range(6):
+            req = urllib.request.Request(url, data=body, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=90) as resp:
+                    self.calls += 1
+                    return json.loads(resp.read())
+            except urllib.error.HTTPError as err:
+                retry_after = err.headers.get("Retry-After")
+                if err.code in (403, 429, 502, 503, 504):
+                    # GitHub asks clients to wait at least a minute after a secondary limit.
+                    wait = int(retry_after) if retry_after else 70 * (attempt + 1)
+                    print(f"  http {err.code}, waiting {wait}s", file=sys.stderr)
+                    time.sleep(wait)
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError):
+                time.sleep(5 * (attempt + 1))
+        raise RuntimeError(f"gave up on {url}")
+
+    def rest(self, path: str) -> Any:
+        return self._request(API + path)
+
+    def graphql(self, query: str) -> dict[str, Any]:
+        time.sleep(1.0)  # be polite: one GraphQL request a second at most
+        out = self._request(API + "/graphql", json.dumps({"query": query}).encode())
+        return out.get("data") or {}
+
+
+def _q(text: str) -> str:
+    return json.dumps(text)
+
+
+def chunks(items: list, size: int) -> Iterable[list]:
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+# ---------------------------------------------------------------- repo list
+
+def top_repos(client: Client, count: int) -> list[dict[str, Any]]:
+    """Most-starred public, non-archived repositories."""
+    seen: dict[str, dict[str, Any]] = {}
+    upper: int | None = None
+    while len(seen) < count:
+        stars_q = f"stars:<={upper}" if upper else "stars:>1000"
+        before = len(seen)
+        last = None
+        for page in range(1, 11):
+            q = urllib.parse.quote(f"{stars_q} archived:false")
+            data = client.rest(f"/search/repositories?q={q}&sort=stars&order=desc&per_page=100&page={page}")
+            time.sleep(7)  # stay far below the search limit of 30 requests a minute
+            items = data.get("items", [])
+            for it in items:
+                seen.setdefault(it["full_name"], {"repo": it["full_name"], "stars": it["stargazers_count"]})
+                last = it["stargazers_count"]
+            if len(items) < 100 or len(seen) >= count:
+                break
+        print(f"  repo list: {len(seen)}", file=sys.stderr)
+        if last is None or len(seen) == before:
+            break
+        upper = last
+    return sorted(seen.values(), key=lambda r: -r["stars"])[:count]
+
+
+# ---------------------------------------------------------------- commits
+
+def resolve_commits(client: Client, repos: list[dict[str, Any]], as_of: str | None) -> None:
+    """Find the commit to read for each repo: HEAD, or the last commit before as_of."""
+    for batch in chunks(repos, 40):
+        parts = []
+        for i, r in enumerate(batch):
+            owner, name = r["repo"].split("/", 1)
+            if as_of:
+                inner = f"history(first: 1, until: {_q(as_of + 'T00:00:00Z')}) {{ nodes {{ oid committedDate }} }}"
+            else:
+                inner = "oid committedDate"
+            parts.append(
+                f"r{i}: repository(owner: {_q(owner)}, name: {_q(name)}) {{ nameWithOwner stargazerCount "
+                f"defaultBranchRef {{ target {{ ... on Commit {{ {inner} }} }} }} }}"
+            )
+        data = client.graphql("query {" + "\n".join(parts) + "}")
+        for i, r in enumerate(batch):
+            node = data.get(f"r{i}") or {}
+            target = ((node.get("defaultBranchRef") or {}).get("target")) or {}
+            if as_of:
+                nodes = (target.get("history") or {}).get("nodes") or []
+                target = nodes[0] if nodes else {}
+            r["oid"] = target.get("oid")
+            r["committed"] = target.get("committedDate")
+            if node.get("nameWithOwner"):
+                r["repo"] = node["nameWithOwner"]  # follow renames
+                r["stars"] = node.get("stargazerCount", r.get("stars", 0))
+
+
+# ---------------------------------------------------------------- workflows
+
+def fetch_workflows(client: Client, repos: list[dict[str, Any]]) -> None:
+    live = [r for r in repos if r.get("oid")]
+    done = 0
+    for batch in chunks(live, 12):
+        parts = []
+        for i, r in enumerate(batch):
+            owner, name = r["repo"].split("/", 1)
+            expr = f"{r['oid']}:.github/workflows"
+            parts.append(
+                f"r{i}: repository(owner: {_q(owner)}, name: {_q(name)}) {{ "
+                f"object(expression: {_q(expr)}) {{ ... on Tree {{ entries {{ name type object {{ {BLOB} }} }} }} }} }}"
+            )
+        data = client.graphql("query {" + "\n".join(parts) + "}")
+        for i, r in enumerate(batch):
+            entries = (((data.get(f"r{i}") or {}).get("object")) or {}).get("entries") or []
+            workflows = []
+            for e in entries:
+                if e.get("type") != "blob" or not e["name"].endswith((".yml", ".yaml")):
+                    continue
+                text = (e.get("object") or {}).get("text")
+                if not text:
+                    continue
+                facts = parse.parse_workflow(text)
+                if facts:
+                    facts["path"] = f".github/workflows/{e['name']}"
+                    workflows.append(facts)
+            r["workflows"] = workflows
+        done += len(batch)
+        if done % 240 == 0:
+            print(f"  workflows: {done}/{len(live)} repos", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- actions
+
+def _candidates(item: dict[str, Any]) -> list[str]:
+    """Git expressions to try for one action or reusable workflow."""
+    ref, path = item["ref"], item["path"]
+    if item["reusable"]:
+        return [f"{ref}:{path}"]
+    base = f"{path}/" if path else ""
+    return [f"{ref}:{base}action.yml", f"{ref}:{base}action.yaml", f"{ref}:{base}Dockerfile"]
+
+
+def fetch_actions(client: Client, todo: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for batch in chunks(todo, 25):
+        parts = []
+        for i, it in enumerate(batch):
+            owner, name = it["repo"].split("/", 1)
+            fields = [f"sha: object(expression: {_q(it['ref'])}) {{ oid ... on Tag {{ target {{ oid }} }} }}"]
+            for j, expr in enumerate(_candidates(it)):
+                fields.append(f"f{j}: object(expression: {_q(expr)}) {{ {BLOB} }}")
+            parts.append(f"a{i}: repository(owner: {_q(owner)}, name: {_q(name)}) {{ nameWithOwner {' '.join(fields)} }}")
+        data = client.graphql("query {" + "\n".join(parts) + "}")
+        for i, it in enumerate(batch):
+            node = data.get(f"a{i}") or {}
+            sha = node.get("sha") or {}
+            rec = {
+                "key": it["key"], "name": it["name"], "repo": it["repo"], "path": it["path"],
+                "ref": it["ref"], "pinned": it["pinned"], "local": it.get("local", False),
+                "kind": "reusable" if it["reusable"] else "action",
+                "resolved": (sha.get("target") or {}).get("oid") or sha.get("oid"),
+                "found": False, "runtime": "unknown", "uses": [], "secrets": [],
+            }
+            cands = _candidates(it)
+            for j, expr in enumerate(cands):
+                text = (node.get(f"f{j}") or {}).get("text")
+                if not text:
+                    continue
+                if expr.endswith("Dockerfile"):
+                    rec.update(found=True, runtime="docker")
+                    break
+                if it["reusable"]:
+                    facts = parse.parse_workflow(text)
+                    if facts:
+                        uses, secrets = [], set()
+                        for job in facts["jobs"]:
+                            uses.extend(job["uses"])
+                            secrets.update(job["secrets"])
+                        rec.update(found=True, runtime="workflow", uses=uses, secrets=sorted(secrets))
+                else:
+                    facts = parse.parse_action(text)
+                    if facts:
+                        rec.update(found=True, runtime=facts["runtime"], uses=facts["uses"])
+                if rec["found"]:
+                    break
+            out[it["key"]] = rec
+    return out
+
+
+def _item_for(use: dict[str, Any], host_repo: str, host_ref: str, remote: bool) -> dict[str, Any] | None:
+    """Turn one `uses` fact into something to fetch. Sets use['key'] for local ones."""
+    if use["kind"] in ("action", "reusable"):
+        return {"key": use["key"], "name": use["name"], "repo": use["repo"], "path": use["path"],
+                "ref": use["ref"], "pinned": use["pinned"], "reusable": use["kind"] == "reusable"}
+    if use["kind"] == "local":
+        # Inside a remote action, "./x" points at the caller's workspace, which we
+        # cannot know. A job-level "./.github/workflows/x.yml" does stay in the same repo.
+        if remote and not (use["reusable"] and use.get("step") == 0):
+            return None
+        name = f"{host_repo}/{use['path']}" if use["path"] else host_repo
+        key = f"{name}@{host_ref}"
+        use["key"], use["name"] = key, name
+        return {"key": key, "name": name, "repo": host_repo, "path": use["path"], "ref": host_ref,
+                "pinned": True, "reusable": use["reusable"], "local": True}
+    return None  # docker images are leaves
+
+
+def collect(name: str, count: int, as_of: str | None, extra: list[str], out_root: Path,
+            repos_from: Path | None = None) -> Path:
+    """Take one snapshot. `repos_from` reuses the repository list of an earlier
+    snapshot (its repo-list.json) instead of asking the search API again."""
+    client = Client()
+    print(f"collecting snapshot '{name}' (repos={count}, as_of={as_of or 'now'})", file=sys.stderr)
+    if repos_from:
+        repos = json.loads((repos_from / "repo-list.json").read_text())[:count or None]
+    else:
+        repos = top_repos(client, count) if count else []
+    repo_list = [{"repo": r["repo"], "stars": r["stars"]} for r in repos]
+    known = {r["repo"].lower() for r in repos}
+    for full in extra:
+        if full.lower() not in known:
+            repos.append({"repo": full, "stars": 0, "extra": True})
+    resolve_commits(client, repos, as_of)
+    fetch_workflows(client, repos)
+    repos = [r for r in repos if r.get("workflows")]
+    print(f"  {len(repos)} repos have workflow files", file=sys.stderr)
+
+    actions: dict[str, dict[str, Any]] = {}
+    frontier: dict[str, dict[str, Any]] = {}
+    for r in repos:
+        for wf in r["workflows"]:
+            for job in wf["jobs"]:
+                for use in job["uses"]:
+                    it = _item_for(use, r["repo"], r["oid"], remote=False)
+                    if it:
+                        frontier.setdefault(it["key"], it)
+    depth = 0
+    while frontier and depth < MAX_DEPTH:
+        depth += 1
+        print(f"  actions depth {depth}: {len(frontier)} to read", file=sys.stderr)
+        got = fetch_actions(client, list(frontier.values()))
+        actions.update(got)
+        nxt: dict[str, dict[str, Any]] = {}
+        for rec in got.values():
+            for use in rec["uses"]:
+                it = _item_for(use, rec["repo"], rec["ref"], remote=True)
+                if it and it["key"] not in actions:
+                    nxt.setdefault(it["key"], it)
+        frontier = nxt
+
+    out = out_root / name
+    out.mkdir(parents=True, exist_ok=True)
+    with gzip.open(out / "repos.jsonl.gz", "wt", encoding="utf-8") as fh:
+        for r in sorted(repos, key=lambda r: r["repo"].lower()):
+            fh.write(json.dumps(r, sort_keys=True) + "\n")
+    with gzip.open(out / "actions.jsonl.gz", "wt", encoding="utf-8") as fh:
+        for key in sorted(actions):
+            fh.write(json.dumps(actions[key], sort_keys=True) + "\n")
+    meta = {
+        "name": name,
+        "as_of": as_of or "now",
+        "collected_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "requested_repos": count,
+        "extra_repos": extra,
+        "repos_with_workflows": len(repos),
+        "action_versions": len(actions),
+        "source": "GitHub REST search + GraphQL API, public repositories only",
+    }
+    (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    if repo_list:
+        (out / "repo-list.json").write_text(json.dumps(repo_list) + "\n")
+    print(f"  wrote {out} ({client.calls} API calls)", file=sys.stderr)
+    return out
