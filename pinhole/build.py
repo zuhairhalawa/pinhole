@@ -157,8 +157,10 @@ def derived_results(steps: list[tuple[str, Any]], also=None) -> dict[str, Any]:
     return found
 
 
-# Well-known repositories to open the web page on, if the snapshot has them.
-FIRST_CHOICES = ("nodejs/node", "twbs/bootstrap", "electron/electron")
+# Well-known repositories for the web page, if the snapshot has them. The page
+# opens on the first one that pins everything and still has a path, and offers
+# the others as "Try" links.
+FIRST_CHOICES = ("nodejs/node", "twbs/bootstrap", "a2ui-project/a2ui", "relatedb/relate", "electron/electron")
 
 
 def first_view(db) -> dict[str, Any]:
@@ -170,15 +172,16 @@ def first_view(db) -> dict[str, Any]:
     from . import queries as Q
     names = [r["repo"] for r in Q.rows(db, Q.FIRST_REPOS)]
     repo = next((n for n in FIRST_CHOICES if n in names), names[0] if names else None)
+    choices = list(FIRST_CHOICES)
     if not repo:
-        return {"repo": None, "answers": []}
+        return {"repo": None, "choices": choices, "answers": []}
     asked = [("REPO", {"repo": repo}), ("SCAN", {"repo": repo, "min_depth": 1}), ("FIXES", {"repo": repo}),
              ("UPSTREAM", {"repo": repo}), ("SCAN_UNREAD", {"repo": repo}), ("JOB_UNREAD", {"repo": repo}),
-             ("SUMMARY", None)]
+             ("SUMMARY", None), ("TRY_REPOS", {"names": choices})]
     answers = [{"name": name, "params": params, "rows": Q.rows(db, getattr(Q, name), params)} for name, params in asked]
     for moving in sorted({row["moving"] for row in answers[1]["rows"]}):
         answers.append({"name": "TAG", "params": {"uses": moving}, "rows": Q.rows(db, Q.TAG, {"uses": moving})})
-    return {"repo": repo, "answers": answers}
+    return {"repo": repo, "choices": choices, "answers": answers}
 
 
 def _read(path: Path) -> list[dict[str, Any]]:

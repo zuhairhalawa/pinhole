@@ -79,6 +79,13 @@ MATCH (r:Repo) WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.other_deep > 0
 RETURN r.name AS repo ORDER BY r.stars DESC, repo
 """
 
+# A few named repositories for the page's "Try" links, with their longest path.
+TRY_REPOS = """
+MATCH (r:Repo) WHERE r.name IN $names
+OPTIONAL MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(:Job)-[m:RUNS_MOVING]->(:Version)
+RETURN r.name AS name, max(m.depth) AS depth
+"""
+
 # ---------------------------------------------------------------- one repository
 
 REPO = """

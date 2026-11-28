@@ -10,9 +10,8 @@ let Q = {};
 const state = { ready: false, snapshot: "", lastRepo: "", lastTag: "", openPath: 0, pendingCypher: "", map: null, lists: {},
   baked: new Map(), queue: [], share: 0, check: null };
 const VIEWS = ["repo", "tag", "fix", "cypher"];
-const PREFERRED = ["nodejs/node", "twbs/bootstrap", "a2ui-project/a2ui", "relatedb/relate", "electron/electron"];
+let PREFERRED = ["nodejs/node", "twbs/bootstrap", "a2ui-project/a2ui", "relatedb/relate", "electron/electron"];
 const still = matchMedia("(prefers-reduced-motion: reduce)");
-const narrow = matchMedia("(max-width: 900px)");
 
 function send(cypher, params) {
   return new Promise((resolve, reject) => {
@@ -37,7 +36,7 @@ worker.onmessage = (ev) => {
   if (m.type === "progress") {
     const share = state.share = m.total > 1 ? Math.round((100 * m.done) / m.total) : 0;
     $("engine").textContent = m.total > 1 ? `${m.text} Step ${m.done} of ${m.total}.` : m.text;
-    $("status").textContent = `Relate is loading the graph in this tab: ${share}%.`;
+    $("status").textContent = first ? "" : `Relate is loading the graph in this tab: ${share}%.`;
     $("bootfill").style.width = $("rule").style.width = `${share}%`;
     $("bar").setAttribute("aria-valuenow", String(share));
     const note = $("loading");
@@ -198,7 +197,8 @@ function pathFigure(repo, m) {
     items.push(el("li", { class: `stop ${pinned ? "pinned" : "moving"}` }, el("span", { class: "dot" }), last && !pinned ? dashes() : null, lbl, last ? null : edge(m, i + 1)));
   });
   const stops = ["the job " + m.job, ...m.path.map((id) => `${short(id)} (${isPinned(id) ? "pinned" : "can move"})`)];
-  return el("ol", { class: `path${items.length > 4 ? " long" : ""}`, "aria-label": `Path: ${stops.join(", then ")}` }, items);
+  // Up to three stops fit side by side; a longer path runs top to bottom.
+  return el("ol", { class: `path${items.length > 3 ? " long" : ""}`, "aria-label": `Path: ${stops.join(", then ")}` }, items);
 }
 
 // After a tag that can move, the line goes on as fading dashes: what runs next is not fixed.
@@ -314,7 +314,7 @@ function showRepo(asked) {
     const withCommit = fixes.rows.some((r) => r.pin_to), image = fixes.rows.find((r) => !r.pin_to);
     if (fixes.rows.length) extra.push(fixBox = more([el("b", {}, count(fixes.rows.length, "line")), " can be fixed in this repository"],
       el("p", {}, withCommit ? "Pin each action to the commit its tag pointed to in the snapshot. " : null,
-        image ? ["An image is pinned by digest. Run ", code(`docker buildx imagetools inspect ${bare(image.now_written)}`), " and write ", code(`${split(bare(image.now_written))[0]}@sha256:…`), " with the digest it prints."] : null),
+        image ? ["An image is pinned by digest. Run ", el("code", { class: "cmd" }, `docker buildx imagetools inspect ${bare(image.now_written)}`), " and write ", code(`${split(bare(image.now_written))[0]}@sha256:…`), " with the digest it prints."] : null),
       table(fixes.rows.slice(0, 80).map((r) => ({ ...r, pin_to: r.pin_to || "its digest" })), withCommit ? ["file", "line", "now_written", "pin_to"] : ["file", "line", "now_written"], ["line"]),
       el("p", { class: "row" }, openInCypher("FIXES", { repo: info.repo }))));
     if (upstream.rows.length) extra.push(more([el("b", {}, count(upstream.rows.length, "line")), " need the maintainer of another repository"],
@@ -459,11 +459,12 @@ function showTag(arg) {
       button.addEventListener("click", play);
       // One authored moment: the first time the map is really on screen, the tag moves once.
       if (still.matches) { state.map.paint(0); return; }
+      if (!("IntersectionObserver" in window)) { setTimeout(() => { if (alive() && host.isConnected) play(); }, 700); return; }
       const seen = new IntersectionObserver((entries) => {
         if (!entries.some((e) => e.isIntersecting)) return;
         seen.disconnect();
         setTimeout(() => { if (alive() && host.isConnected) play(); }, 450);
-      }, { threshold: 0.3 });
+      }, { rootMargin: "0px 0px -35% 0px" });
       seen.observe(host);
     });
     return parts;
@@ -704,9 +705,7 @@ async function missing(asked, view) {
 async function examples(view) {
   const box = $("try");
   if (view === "repo") {
-    const rows = await once("try-repos", async () => (await query(
-      "MATCH (r:Repo) WHERE r.name IN $names OPTIONAL MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(:Job)-[m:RUNS_MOVING]->(:Version) RETURN r.name AS name, max(m.depth) AS depth",
-      { names: PREFERRED })).rows);
+    const rows = await once("try-repos", async () => (await query(Q.TRY_REPOS, { names: PREFERRED })).rows);
     const pick = PREFERRED.map((name) => rows.find((r) => r.name === name)).filter((r) => r && r.name !== state.lastRepo).slice(0, 3);
     box.replaceChildren();
     if (pick.length) make(box, null, ["Try ", pick.map((r, i) => [i ? (i === pick.length - 1 ? " or " : ", ") : "", el("a", { href: link("repo", r.name) }, r.name), r.depth >= 3 ? ` (${r.depth} steps)` : ""])]);
@@ -754,9 +753,6 @@ function wire() {
   sel.addEventListener("change", () => { $("cypher-input").value = EXAMPLES[sel.value]; runCypher(); });
   $("cypher-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); runCypher(); } });
   window.addEventListener("hashchange", route);
-  const stack = () => document.documentElement.classList.toggle("stack", narrow.matches);
-  narrow.addEventListener("change", stack);
-  stack();
   let timer = 0;
   window.addEventListener("resize", () => { clearTimeout(timer); timer = setTimeout(() => state.redraw && state.redraw(), 150); });
 }
@@ -787,10 +783,12 @@ async function ready() {
       fetch("data/first.json").then((r) => (r.ok ? r.json() : null)).catch(() => null)]);
     Q = queries;
     worker.postMessage({ type: "load", url: "data/graph.json.gz" });
+    if (baked && Array.isArray(baked.choices)) PREFERRED = baked.choices;
     if (baked && baked.repo) {
       for (const a of baked.answers) if (Q[a.name]) state.baked.set(key(Q[a.name], a.params), a.rows);
       state.snapshot = baked.snapshot;
       first = baked.repo;
+      $("status").textContent = "";
       $("boot").hidden = true;
       await route();
     }

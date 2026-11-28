@@ -223,7 +223,7 @@ Rebuild the store offline with `pinhole build` (about 11 seconds on our Mac).
 - Plain HTML, CSS and JavaScript. No framework and no build step.
 - The typefaces [Overpass and Overpass Mono](https://github.com/RedHatOfficial/Overpass) (SIL Open Font License 1.1), served from `web/fonts/`
 
-Tested on macOS (Apple silicon) with Python 3.15.
+Tested on macOS (Apple silicon) with Python 3.15 and 3.12, from a clean clone (`sh scripts/fresh_clone_test.sh`).
 
 ## License
 

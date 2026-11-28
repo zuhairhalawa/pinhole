@@ -277,7 +277,10 @@ def test_export_gives_the_first_screen_its_answers(tmp_path):
     conn = relate.connect(":memory:")
     build.run_plan(conn, build.plan(snap))
     by_name = {a["name"]: a for a in first["answers"] if a["name"] != "TAG"}
-    assert set(by_name) == {"REPO", "SCAN", "FIXES", "UPSTREAM", "SCAN_UNREAD", "JOB_UNREAD", "SUMMARY"}
+    assert set(by_name) == {"REPO", "SCAN", "FIXES", "UPSTREAM", "SCAN_UNREAD", "JOB_UNREAD", "SUMMARY", "TRY_REPOS"}
+    # The "Try" links are answered too, for the same names the page will ask about.
+    assert by_name["TRY_REPOS"]["params"] == {"names": first["choices"]} and "nodejs/node" in first["choices"]
+    assert by_name["TRY_REPOS"]["rows"] == Q.rows(conn, Q.TRY_REPOS, {"names": first["choices"]})
     scan = {"repo": "app/web", "min_depth": 1}
     assert by_name["SCAN"]["params"] == scan and by_name["SCAN"]["rows"] == Q.rows(conn, Q.SCAN, scan)
     tags = [a for a in first["answers"] if a["name"] == "TAG"]
@@ -287,7 +290,8 @@ def test_export_gives_the_first_screen_its_answers(tmp_path):
 def test_export_has_no_first_screen_when_no_repository_fits(tmp_path):
     out = tmp_path / "web" / "graph.json.gz"
     build.export_web(write_snapshot(tmp_path), out)  # both repositories name a moving tag themselves
-    assert json.loads((out.parent / "first.json").read_text()) == {"snapshot": "fixture", "repo": None, "answers": []}
+    first = json.loads((out.parent / "first.json").read_text())
+    assert (first["snapshot"], first["repo"], first["answers"]) == ("fixture", None, [])
 
 
 def test_hub_is_one_row_of_hidden_hubs_asked_for_directly(db):
