@@ -3,80 +3,69 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Pinhole: the moving code behind pinned GitHub Actions</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%2315171c' stroke='%23e8e6e1' stroke-width='2'/%3E%3Ccircle cx='8' cy='8' r='2.2' fill='%23f08a5d'/%3E%3C/svg%3E">
+<meta name="description" content="You pinned every action. Your workflow can still run code that someone else can change. Pinhole shows the path, with Relate running in this browser tab.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 26'%3E%3Ccircle cx='13' cy='13' r='9.5' fill='%23fff' stroke='%23141414' stroke-width='5'/%3E%3Ccircle cx='13' cy='13' r='2.8' fill='%23e0531f'/%3E%3C/svg%3E">
+<link rel="preload" href="fonts/overpass-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<a class="skip" href="#main">Skip to the result</a>
+
 <header class="top">
-  <div class="brand">
-    <span class="mark" aria-hidden="true"></span>
-    <h1>Pinhole</h1>
-  </div>
-  <p class="tag">You pinned every action. Your workflow still runs code that someone else can change.</p>
-  <p class="engine" id="engine">Starting Relate in this browser tab…</p>
-  <div class="bar" id="bar"><div id="barfill"></div></div>
+  <a class="brand" href="#">
+    <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><circle cx="13" cy="13" r="9.5" fill="none" stroke="currentColor" stroke-width="5"/><circle cx="13" cy="13" r="2.6" fill="currentColor"/></svg>
+    Pinhole
+  </a>
+  <form class="search" id="ask" role="search">
+    <label class="sr" for="ask-input" id="ask-label">Repository in the snapshot</label>
+    <input id="ask-input" list="ask-list" placeholder="owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <datalist id="ask-list"></datalist>
+    <button type="submit">Check</button>
+  </form>
+  <nav aria-label="Views">
+    <a href="#repo" data-view="repo" data-label="Repository">Repository</a>
+    <a href="#tag" data-view="tag" data-label="If a tag moves">If a tag moves</a>
+    <a href="#fix" data-view="fix" data-label="Fix first">Fix first</a>
+    <a href="#cypher" data-view="cypher" data-label="Cypher">Cypher</a>
+  </nav>
+  <i class="rule" id="rule"></i>
 </header>
 
-<main id="main" hidden>
-  <section class="numbers" id="numbers" aria-label="Headline numbers"></section>
-
-  <nav class="tabs" role="tablist">
-    <button role="tab" data-tab="scan" aria-selected="true">Scan a repository</button>
-    <button role="tab" data-tab="takeover">If an action is taken over</button>
-    <button role="tab" data-tab="hubs">Where one fix helps most</button>
-    <button role="tab" data-tab="cypher">Ask in Cypher</button>
-  </nav>
-
-  <section class="panel" id="tab-scan">
-    <form id="scan-form" class="ask">
-      <label for="scan-input">Repository in the snapshot</label>
-      <div class="row">
-        <input id="scan-input" list="repo-list" placeholder="owner/repo" autocomplete="off" spellcheck="false">
-        <datalist id="repo-list"></datalist>
-        <button type="submit">Scan</button>
-      </div>
-      <p class="hint">Try one of these. Each pins everything in its own files, and still runs moving code named in another repository's action:</p>
-      <div class="chips" id="scan-chips"></div>
-    </form>
-    <div id="scan-out"></div>
+<main id="main" tabindex="-1">
+  <section id="boot">
+    <h1>Starting Relate in this tab</h1>
+    <div class="loadline" role="progressbar" aria-label="Loading the graph" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar"><i id="bootfill"></i></div>
+    <p id="engine" aria-live="polite">Fetching the engine. The graph loads once; after that every answer is a query.</p>
   </section>
 
-  <section class="panel" id="tab-takeover" hidden>
-    <form id="takeover-form" class="ask">
-      <label for="takeover-input">Action</label>
-      <div class="row">
-        <input id="takeover-input" list="action-list" placeholder="owner/action" autocomplete="off" spellcheck="false">
-        <datalist id="action-list"></datalist>
-        <button type="submit">Trace</button>
-      </div>
-      <p class="hint">Try one of these. Many jobs run them only through another action:</p>
-      <div class="chips" id="takeover-chips"></div>
-    </form>
-    <div id="takeover-out"></div>
-  </section>
+  <section id="view-repo" hidden></section>
+  <section id="view-tag" hidden></section>
+  <section id="view-fix" hidden></section>
 
-  <section class="panel" id="tab-hubs" hidden>
-    <div id="hubs-out"></div>
-  </section>
-
-  <section class="panel" id="tab-cypher" hidden>
-    <form id="cypher-form" class="ask">
-      <label for="cypher-input">Cypher, run by Relate in this tab</label>
-      <textarea id="cypher-input" rows="6" spellcheck="false"></textarea>
-      <div class="row">
-        <button type="submit">Run</button>
-        <select id="cypher-examples" aria-label="Example queries"></select>
+  <section id="view-cypher" hidden>
+    <h1>Ask the graph yourself.</h1>
+    <p class="lead">Any Cypher, run by Relate in this tab. The other three views are fixed queries; you can open each of them here and change it.</p>
+    <form id="cypher-form" class="cy">
+      <label for="cypher-input">Query</label>
+      <textarea id="cypher-input" rows="7" spellcheck="false" autocapitalize="off"></textarea>
+      <div class="cy-row">
+        <button type="submit" class="go">Run</button>
+        <label class="sr" for="cypher-examples">Example queries</label>
+        <select id="cypher-examples"></select>
       </div>
     </form>
-    <div id="cypher-out"></div>
+    <div id="cypher-out" class="out"></div>
   </section>
+
+  <p class="ctx"><span id="try"></span><span id="status" role="status">Relate has not started yet.</span></p>
 </main>
 
-<footer>
-  <p>Data: public workflow files of the most-starred GitHub repositories, read at one fixed commit each.
+<footer class="foot">
+  <p class="note">Data: public workflow files of the most-starred GitHub repositories, each read at one fixed commit.
   A moving reference is a fact about a file, not a flaw report. Built on
-  <a href="https://github.com/relatedb/relate">Relate</a>, running here as WebAssembly. Nothing is sent to a server.</p>
+  <a href="https://github.com/relatedb/relate">Relate</a>. Nothing you type is sent to a server.</p>
 </footer>
 <script type="module" src="app.js"></script>
 </body>

@@ -138,17 +138,47 @@ def _props(keys: tuple[str, ...], wanted: bool) -> str:
     return "".join(f", {k}: row.{k}" for k in keys) if wanted else ""
 
 
-def derived_results(steps: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Run a full load natively and read back what DERIVE worked out."""
+def derived_results(steps: list[tuple[str, Any]], also=None) -> dict[str, Any]:
+    """Run a full load natively and read back what DERIVE worked out.
+
+    `also` is called with the loaded graph before it is closed, for anything else
+    that has to be read from it.
+    """
     db = relate.connect(":memory:")
     try:
         run_plan(db, steps)
         found = {name: [dict(r) for r in db.execute(query)] for name, query in READ_DERIVED.items()}
+        if also:
+            also(db)
     finally:
         db.close()
     for name in ("jobs", "repos"):
         found[name] = {row.pop("key"): row for row in found[name]}
     return found
+
+
+# Well-known repositories to open the web page on, if the snapshot has them.
+FIRST_CHOICES = ("nodejs/node", "twbs/bootstrap", "electron/electron")
+
+
+def first_view(db) -> dict[str, Any]:
+    """The answers for the web page's first screen.
+
+    The page shows them while the graph is still loading in the browser. They are
+    the same fixed queries, run by Relate here, when the page data is built.
+    """
+    from . import queries as Q
+    names = [r["repo"] for r in Q.rows(db, Q.FIRST_REPOS)]
+    repo = next((n for n in FIRST_CHOICES if n in names), names[0] if names else None)
+    if not repo:
+        return {"repo": None, "answers": []}
+    asked = [("REPO", {"repo": repo}), ("SCAN", {"repo": repo, "min_depth": 1}), ("FIXES", {"repo": repo}),
+             ("UPSTREAM", {"repo": repo}), ("SCAN_UNREAD", {"repo": repo}), ("JOB_UNREAD", {"repo": repo}),
+             ("SUMMARY", None)]
+    answers = [{"name": name, "params": params, "rows": Q.rows(db, getattr(Q, name), params)} for name, params in asked]
+    for moving in sorted({row["moving"] for row in answers[1]["rows"]}):
+        answers.append({"name": "TAG", "params": {"uses": moving}, "rows": Q.rows(db, Q.TAG, {"uses": moving})})
+    return {"repo": repo, "answers": answers}
 
 
 def _read(path: Path) -> list[dict[str, Any]]:
@@ -388,11 +418,13 @@ def build(snapshot: Path, store: Path, quiet: bool = False) -> dict[str, int]:
 
 
 def export_web(snapshot: Path, out: Path, max_repos: int | None = None) -> int:
-    """Write the load plan as gzip JSON for the browser demo."""
-    derived = derived_results(plan(snapshot, max_repos))
+    """Write the load plan as gzip JSON for the browser demo, and first.json beside it."""
+    first: dict[str, Any] = {"snapshot": snapshot.name}
+    derived = derived_results(plan(snapshot, max_repos), lambda db: first.update(first_view(db)))
     steps = plan(snapshot, max_repos, derived)
     payload = {"snapshot": snapshot.name, "steps": [{"cypher": " ".join(q.split()), "params": p} for q, p in steps]}
     out.parent.mkdir(parents=True, exist_ok=True)
+    (out.parent / "first.json").write_text(json.dumps(first, separators=(",", ":"), default=str) + "\n")
     raw = json.dumps(payload, separators=(",", ":")).encode()
     with gzip.GzipFile(out, "wb", mtime=0) as fh:
         fh.write(raw)

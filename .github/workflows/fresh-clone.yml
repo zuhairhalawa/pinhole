@@ -27,6 +27,10 @@ jobs:
           pinhole --store /tmp/rebuilt.rl build
           pinhole --store /tmp/rebuilt.rl --json summary > rebuilt.json
           diff committed.json rebuilt.json
+      - name: The page's queries and first screen are what the code and the snapshot give
+        run: |
+          pinhole export-web
+          git diff --exit-code -- web/queries.json web/data/first.json
       - name: Scan this repository's own workflow, at any depth
         run: pinhole scan --path . --fail-on-moving
         env:

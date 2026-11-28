@@ -5,6 +5,7 @@
   pinhole scan --path .                the same for a folder on disk (use --fail-on-moving in CI)
   pinhole check OWNER/ACTION@REF       what one reference brings with it
   pinhole takeover OWNER/ACTION        who is reached if this action's tags are moved
+  pinhole tag OWNER/ACTION@REF         who runs one exact tag, and the file lines that name it
   pinhole hubs                         nested moving references that reach the most repos
   pinhole backtest                     replay the March 2025 tj-actions incident (offline)
   pinhole build                        rebuild the store from the snapshot (offline)
@@ -295,6 +296,60 @@ def cmd_takeover(args) -> None:
     emit(args, d, "\n".join(lines))
 
 
+def count(n: int, one: str, many: str | None = None) -> str:
+    return f"{n:,} {one if n == 1 else many or one + 's'}"
+
+
+def tag_data(db, uses: str, limit: int = 15) -> dict[str, Any]:
+    tag = Q.one(db, Q.TAG, {"uses": uses})
+    if not tag:
+        return {"error": f"{uses} is not in this snapshot"}
+    out: dict[str, Any] = {"tag": tag, "written_inside": [], "written_in_workflows": []}
+    if tag["pinned"]:
+        return out
+    key = tag["uses"]
+    for place in Q.rows(db, Q.TAG_INSIDE, {"uses": key, "limit": limit}):
+        place["reached"] = Q.rows(db, Q.TAG_INSIDE_REPOS, {"uses": key, "inside": place["inside"], "limit": limit})
+        out["written_inside"].append(place)
+    out["written_in_workflows"] = Q.rows(db, Q.TAG_DIRECT_REPOS, {"uses": key, "limit": limit})
+    return out
+
+
+def cmd_tag(args) -> None:
+    db = open_store(args.store)
+    d = tag_data(db, args.uses, args.limit)
+    if "error" in d:
+        sys.exit(d["error"])
+    t = d["tag"]
+    if t["pinned"]:
+        emit(args, d, f"{short(t['uses'])} is pinned. It cannot be moved, so nothing is listed here.\n"
+                      f"Run `pinhole check {short(t['uses'])}` to see what it brings with it.")
+        return
+    repo_word = lambda n: count(n, "repository", "repositories")
+    reached = lambda rows: [f"      {r['repo']}  {r['workflow']}:{r['line']}  job `{r['job']}`"
+                            + ("  [job can read secrets or write]" if r["privileged_jobs"] else "") for r in rows]
+    lines = [
+        f"{repo_word(t['repos'])} and {count(t['jobs'], 'job')} run {t['uses']}.",
+        f"  {t['privileged_jobs']:,} of those jobs can read a secret or have a declared write token.",
+        f"  {t['repos_pinning_own_files']:,} of those repositories pin everything in their own files.",
+        f"  {t['repos_naming_it_in_a_workflow']:,} of them name it in a workflow file of their own.",
+    ]
+    if d["written_inside"]:
+        lines += ["", "Written inside other files. One fix on such a line helps every repository behind it:"]
+        for place in d["written_inside"]:
+            lines.append(f"  {short(place['inside'])}, line {place['line']}: "
+                         f"{repo_word(place['repos'])}, {count(place['jobs'], 'job')}")
+            lines += reached(place["reached"])
+            if place["repos"] > len(place["reached"]):
+                lines.append(f"      and {place['repos'] - len(place['reached']):,} more (use --limit)")
+    if d["written_in_workflows"]:
+        lines += ["", "Named in a workflow file of the repository itself:"] + reached(d["written_in_workflows"])
+        more = t["repos_naming_it_in_a_workflow"] - len(d["written_in_workflows"])
+        if more > 0:
+            lines.append(f"      and {more:,} more (use --limit)")
+    emit(args, d, "\n".join(lines))
+
+
 def cmd_hubs(args) -> None:
     db = open_store(args.store)
     d = {
@@ -404,6 +459,8 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("check"); p.add_argument("uses"); p.set_defaults(fn=cmd_check)
     p = sub.add_parser("takeover"); p.add_argument("action"); p.add_argument("--limit", type=int, default=10)
     p.set_defaults(fn=cmd_takeover)
+    p = sub.add_parser("tag"); p.add_argument("uses"); p.add_argument("--limit", type=int, default=10)
+    p.set_defaults(fn=cmd_tag)
     p = sub.add_parser("hubs"); p.add_argument("--limit", type=int, default=10); p.set_defaults(fn=cmd_hubs)
     sub.add_parser("backtest").set_defaults(fn=cmd_backtest)
     p = sub.add_parser("build"); p.add_argument("--snapshot"); p.set_defaults(fn=cmd_build)

@@ -66,6 +66,18 @@ def takeover(action: str, limit: int = 10) -> dict:
 
 
 @mcp.tool()
+def who_runs_tag(uses: str, limit: int = 10) -> dict:
+    """Who runs one exact moving reference, such as `owner/action@v4` or an image tag.
+
+    `written_inside` lists the lines in other actions and reusable workflows that
+    name it, with the repositories behind each line. `written_in_workflows` lists
+    repositories that name it in a workflow file of their own. A pinned reference
+    returns empty lists, because it cannot be moved.
+    """
+    return cli.tag_data(db(), uses, limit)
+
+
+@mcp.tool()
 def summary() -> dict:
     """Headline numbers of the snapshot, and which snapshot this is."""
     return cli.summary_data(db())

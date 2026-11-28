@@ -176,3 +176,122 @@ def test_takeover_says_so_when_there_is_no_later_wave(db, capsys, monkeypatch, n
     text = capsys.readouterr().out
     assert ("wave 2: " in text) == has_later_wave
     assert ("Later waves: no repository outside wave 1 was found" in text) == (not has_later_wave)
+
+
+def test_proof_shows_the_first_line_when_a_job_repeats_a_step(tmp_path):
+    # Same action in two steps of one job: the proof must point at the first one,
+    # the same one every time.
+    snap = write_snapshot(tmp_path)
+    with gzip.open(snap / "repos.jsonl.gz", "wt") as fh:
+        fh.write(json.dumps({"repo": "app/web", "stars": 1, "oid": "c" * 40, "committed": "2026-01-01T00:00:00Z",
+                             "workflows": [{"path": ".github/workflows/ci.yml", "name": "CI", "triggers": ["push"],
+                                            "jobs": [job("build", [use(f"good/setup@{SHA}", True, 1, 12),
+                                                                   use(f"good/setup@{SHA}", True, 2, 30)])]}]}) + "\n")
+    conn = relate.connect(":memory:")
+    build.run_plan(conn, build.plan(snap))
+    scan = Q.rows(conn, Q.SCAN, {"repo": "app/web", "min_depth": 1})
+    proof = Q.one(conn, Q.PROOF_IN_REPO, {"repo": "app/web", "action": "tool/fetch"})
+    assert [(row["moving"], row["line"]) for row in scan] == [("tool/fetch@v1", 12)]
+    assert proof["line"] == 12
+
+
+# ---------------------------------------------------------------- one moving reference
+
+REACHED = {"repo": "app/web", "stars": 10, "jobs": 1, "privileged_jobs": 0, "pins_own_files": False,
+           "workflow": ".github/workflows/ci.yml"}
+
+
+def test_tag_shows_the_file_line_that_names_it_and_who_is_reached(db):
+    d = cli.tag_data(db, "TOOL/fetch@v1")  # names are matched without case
+    assert d["tag"] == {"uses": "tool/fetch@v1", "pinned": False, "kind": "action", "repos": 1, "jobs": 1,
+                        "privileged_jobs": 0, "repos_naming_it_in_a_workflow": 0, "repos_pinning_own_files": 0}
+    assert d["written_in_workflows"] == []
+    (place,) = d["written_inside"]
+    assert (place["inside"], place["inside_pinned"], place["line"]) == (f"good/setup@{SHA}", True, 7)
+    assert (place["repos"], place["jobs"], place["privileged_jobs"]) == (1, 1, 0)
+    assert place["reached"] == [{**REACHED, "job": "build", "line": 12}]
+
+
+def test_tag_named_in_a_workflow_file_has_no_other_file(db):
+    d = cli.tag_data(db, "lint/run@v3")
+    assert d["tag"]["repos_naming_it_in_a_workflow"] == 1 and d["written_inside"] == []
+    assert d["written_in_workflows"] == [{**REACHED, "job": "lint", "line": 20}]
+
+
+def test_tag_says_when_a_reference_is_unknown_or_cannot_move(db):
+    assert cli.tag_data(db, "nobody/nothing@v1") == {"error": "nobody/nothing@v1 is not in this snapshot"}
+    pinned = cli.tag_data(db, f"good/setup@{SHA}")
+    assert pinned["tag"]["pinned"] is True and pinned["tag"]["repos"] == 0
+    assert pinned["written_inside"] == [] and pinned["written_in_workflows"] == []
+
+
+def test_action_tags_lists_the_moving_tags_of_an_action(db):
+    got = Q.rows(db, Q.ACTION_TAGS, {"action": "Tool/Fetch"})
+    assert got == [{"uses": "tool/fetch@v1", "ref": "v1", "repos": 1, "jobs": 1}]
+
+
+def test_tag_command_prints_where_it_is_written(db, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "open_store", lambda path: db)
+    cli.main(["tag", "tool/fetch@v1"])
+    text = capsys.readouterr().out
+    assert "1 repository and 1 job run tool/fetch@v1" in text
+    assert f"good/setup@{SHA[:7]}, line 7" in text
+    assert "app/web" in text and "ci.yml:12" in text
+
+
+def test_image_tag_is_found_with_or_without_the_docker_prefix(tmp_path):
+    snap = write_snapshot(tmp_path)
+    image = {"key": "docker://ghcr.io/x/y:v1", "kind": "docker", "line": 3, "name": "ghcr.io/x/y",
+             "pinned": False, "raw": "docker://ghcr.io/x/y:v1", "ref": "v1", "step": 0}
+    with gzip.open(snap / "actions.jsonl.gz", "wt") as fh:
+        for a in (action(f"good/setup@{SHA}", True, "docker", [image]), action("lint/run@v3", False, "node"),
+                  action("base/core@v1", False, "node")):
+            fh.write(json.dumps(a) + "\n")
+    conn = relate.connect(":memory:")
+    build.run_plan(conn, build.plan(snap))
+    for asked in ("docker://ghcr.io/x/y:v1", "GHCR.io/x/y:v1"):
+        d = cli.tag_data(conn, asked)
+        assert d["tag"]["uses"] == "docker://ghcr.io/x/y:v1" and d["tag"]["kind"] == "image"
+        assert d["tag"]["repos"] == 1 and d["written_inside"][0]["line"] == 3
+
+
+def test_scan_gives_the_line_of_every_step_of_the_path(db):
+    deep = [m for m in cli.scan_data(db, "app/web")["moving"] if m["depth"] > 1]
+    # ci.yml line 12 names good/setup; good/setup's own file names tool/fetch at line 7.
+    assert deep[0]["lines"] == [12, 7]
+
+
+# ---------------------------------------------------------------- the page's first screen
+
+def test_export_gives_the_first_screen_its_answers(tmp_path):
+    # app/web with only its pinned job: it pins everything and still runs tool/fetch@v1.
+    snap = write_snapshot(tmp_path)
+    with gzip.open(snap / "repos.jsonl.gz", "wt") as fh:
+        fh.write(json.dumps({"repo": "app/web", "stars": 10, "oid": "c" * 40, "committed": "2026-01-01T00:00:00Z",
+                             "workflows": [{"path": ".github/workflows/ci.yml", "name": "CI", "triggers": ["push"],
+                                            "jobs": [job("build", [use(f"good/setup@{SHA}", True, 1, 12)])]}]}) + "\n")
+    out = tmp_path / "web" / "graph.json.gz"
+    build.export_web(snap, out)
+    first = json.loads((out.parent / "first.json").read_text())
+    assert (first["snapshot"], first["repo"]) == ("fixture", "app/web")
+    conn = relate.connect(":memory:")
+    build.run_plan(conn, build.plan(snap))
+    by_name = {a["name"]: a for a in first["answers"] if a["name"] != "TAG"}
+    assert set(by_name) == {"REPO", "SCAN", "FIXES", "UPSTREAM", "SCAN_UNREAD", "JOB_UNREAD", "SUMMARY"}
+    scan = {"repo": "app/web", "min_depth": 1}
+    assert by_name["SCAN"]["params"] == scan and by_name["SCAN"]["rows"] == Q.rows(conn, Q.SCAN, scan)
+    tags = [a for a in first["answers"] if a["name"] == "TAG"]
+    assert [a["params"] for a in tags] == [{"uses": "tool/fetch@v1"}] and tags[0]["rows"][0]["repos"] == 1
+
+
+def test_export_has_no_first_screen_when_no_repository_fits(tmp_path):
+    out = tmp_path / "web" / "graph.json.gz"
+    build.export_web(write_snapshot(tmp_path), out)  # both repositories name a moving tag themselves
+    assert json.loads((out.parent / "first.json").read_text()) == {"snapshot": "fixture", "repo": None, "answers": []}
+
+
+def test_hub_is_one_row_of_hidden_hubs_asked_for_directly(db):
+    (row,) = Q.rows(db, Q.HIDDEN_HUBS, {"limit": 5})
+    hub = Q.one(db, Q.HUB, {"uses": row["moving"], "action": "GOOD/setup"})  # matched without case
+    assert hub == {"inside_action": "good/setup", "jobs": row["jobs"], "repos": row["repos"], "versions": 1}
+    assert Q.rows(db, Q.HUB, {"uses": row["moving"], "action": "lint/run"}) == []

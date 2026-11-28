@@ -72,6 +72,13 @@ COUNTS = """
 MATCH (n) RETURN labels(n)[0] AS label, count(*) AS count ORDER BY count DESC
 """
 
+# Repositories that pin everything in their own files and still run a moving
+# reference, most stars first. The web page opens on one of them.
+FIRST_REPOS = """
+MATCH (r:Repo) WHERE r.direct_moving = 0 AND r.own_deep = 0 AND r.other_deep > 0
+RETURN r.name AS repo ORDER BY r.stars DESC, repo
+"""
+
 # ---------------------------------------------------------------- one repository
 
 REPO = """
@@ -85,11 +92,13 @@ RETURN r.name AS repo, r.stars AS stars, r.commit AS commit, r.uses_count AS use
 SCAN = """
 MATCH (r:Repo)-[:HAS_WORKFLOW]->(w:Workflow)-[:HAS_JOB]->(j:Job)-[m:RUNS_MOVING]->(v:Version)
 WHERE toLower(r.name) = toLower($repo) AND m.depth >= $min_depth
-MATCH p = SHORTEST 1 (j)-[:USES]->+(v)
+MATCH p = ALL SHORTEST (j)-[:USES]->+(v)
+WITH r, w, j, m, v, p ORDER BY [e IN relationships(p) | e.line], [n IN nodes(p)[1..] | n.id]
+WITH r, w, j, m, v, head(collect(p)) AS p
 RETURN w.path AS workflow, j.name AS job, j.privileged AS privileged, j.secret_count AS secrets,
        j.token AS token, v.id AS moving, m.depth AS depth, m.in_own_files AS in_own_files,
        [n IN nodes(p)[1..] | n.id] AS path,
-       relationships(p)[0].line AS line
+       relationships(p)[0].line AS line, [e IN relationships(p) | e.line] AS lines
 ORDER BY depth DESC, workflow, job, moving
 """
 
@@ -225,7 +234,9 @@ REACH_PROOF = """
 MATCH (a:Action)<-[:VERSION_OF]-(v:Version {pinned: false})<-[:RUNS_MOVING]-(j:Job {privileged: true})
       <-[:HAS_JOB]-(w:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)<-[:HOSTED_IN]-(b:Action)
 WHERE toLower(a.name) = toLower($a) AND toLower(b.name) = toLower($b)
-MATCH p = SHORTEST 1 (j)-[:USES]->+(v)
+MATCH p = ALL SHORTEST (j)-[:USES]->+(v)
+WITH r, w, j, v, p ORDER BY [e IN relationships(p) | e.line], [n IN nodes(p)[1..] | n.id]
+WITH r, w, j, v, head(collect(p)) AS p
 OPTIONAL MATCH (j)-[:READS]->(s:Secret)
 RETURN r.name AS repo, w.path AS workflow, j.name AS job, j.token AS token,
        collect(DISTINCT s.name) AS secrets, [n IN nodes(p)[1..] | n.id] AS path
@@ -238,13 +249,77 @@ PROOF_IN_REPO = """
 MATCH (r:Repo)-[:HAS_WORKFLOW]->(w:Workflow)-[:HAS_JOB]->(j:Job)-[m:RUNS_MOVING]->(v:Version)
       -[:VERSION_OF]->(a:Action)
 WHERE toLower(r.name) = toLower($repo) AND toLower(a.name) = toLower($action)
-MATCH p = SHORTEST 1 (j)-[:USES]->+(v)
+MATCH p = ALL SHORTEST (j)-[:USES]->+(v)
+WITH r, w, j, m, v, p ORDER BY [e IN relationships(p) | e.line], [n IN nodes(p)[1..] | n.id]
+WITH r, w, j, m, v, head(collect(p)) AS p
 OPTIONAL MATCH (j)-[:READS]->(s:Secret)
 RETURN r.name AS repo, r.commit AS commit, r.committed AS committed, w.path AS workflow, j.name AS job,
        j.privileged AS privileged, collect(DISTINCT s.name) AS secrets, [n IN nodes(p)[1..] | n.id] AS path,
        relationships(p)[0].line AS line, m.depth AS depth
-ORDER BY size(secrets) DESC, depth DESC, workflow, job
+ORDER BY size(secrets) DESC, depth DESC, workflow, job, line
 LIMIT 1
+"""
+
+# ---------------------------------------------------------------- one moving reference
+
+# One exact reference (a tag, a branch or an image tag) and how many run it.
+# An image can be asked for with or without the leading "docker://".
+TAG = """
+MATCH (v:Version) WHERE toLower(v.id) IN [toLower($uses), 'docker://' + toLower($uses)]
+OPTIONAL MATCH (v)<-[m:RUNS_MOVING]-(j:Job)<-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
+RETURN v.id AS uses, v.pinned AS pinned, v.kind AS kind,
+       count(DISTINCT r) AS repos, count(DISTINCT j) AS jobs,
+       count(DISTINCT CASE WHEN j.privileged THEN j END) AS privileged_jobs,
+       count(DISTINCT CASE WHEN m.depth = 1 THEN r END) AS repos_naming_it_in_a_workflow,
+       count(DISTINCT CASE WHEN r.direct_moving = 0 AND r.own_deep = 0 THEN r END) AS repos_pinning_own_files
+"""
+
+# The three queries below take the exact id that TAG returns, so they can use the index.
+
+# The lines in other actions and reusable workflows that name this reference.
+# If the maintainer of that file pins the line, every repository behind it is fixed.
+TAG_INSIDE = """
+MATCH (j:Job)-[:USES]->+(f:Version)-[u:USES]->(v:Version {id: $uses})
+MATCH (j)<-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
+RETURN f.id AS inside, f.pinned AS inside_pinned, min(u.line) AS line,
+       count(DISTINCT r) AS repos, count(DISTINCT j) AS jobs,
+       count(DISTINCT CASE WHEN j.privileged THEN j END) AS privileged_jobs
+ORDER BY repos DESC, jobs DESC, inside
+LIMIT $limit
+"""
+
+# The repositories behind one such line, most stars first, each with one job as proof.
+TAG_INSIDE_REPOS = """
+MATCH p = (j:Job)-[:USES]->+(f:Version {id: $inside})-[:USES]->(v:Version {id: $uses})
+MATCH (r:Repo)-[:HAS_WORKFLOW]->(w:Workflow)-[:HAS_JOB]->(j)
+WITH r, w, j, relationships(p)[0].line AS line ORDER BY j.privileged DESC, w.path, j.name, line
+RETURN r.name AS repo, r.stars AS stars, count(DISTINCT j) AS jobs,
+       count(DISTINCT CASE WHEN j.privileged THEN j END) AS privileged_jobs,
+       r.direct_moving = 0 AND r.own_deep = 0 AS pins_own_files,
+       head(collect(w.path)) AS workflow, head(collect(j.name)) AS job, head(collect(line)) AS line
+ORDER BY stars DESC, repo
+LIMIT $limit
+"""
+
+# The repositories that name the reference in a workflow file of their own.
+TAG_DIRECT_REPOS = """
+MATCH (r:Repo)-[:HAS_WORKFLOW]->(w:Workflow)-[:HAS_JOB]->(j:Job)-[u:USES]->(v:Version {id: $uses, pinned: false})
+WITH r, w, j, u.line AS line ORDER BY j.privileged DESC, w.path, j.name, line
+RETURN r.name AS repo, r.stars AS stars, count(DISTINCT j) AS jobs,
+       count(DISTINCT CASE WHEN j.privileged THEN j END) AS privileged_jobs,
+       r.direct_moving = 0 AND r.own_deep = 0 AS pins_own_files,
+       head(collect(w.path)) AS workflow, head(collect(j.name)) AS job, head(collect(line)) AS line
+ORDER BY stars DESC, repo
+LIMIT $limit
+"""
+
+# The moving tags and branches of one action, most used first.
+ACTION_TAGS = """
+MATCH (a:Action)<-[:VERSION_OF]-(v:Version {pinned: false})<-[:RUNS_MOVING]-(j:Job)
+      <-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
+WHERE toLower(a.name) IN [toLower($action), 'docker://' + toLower($action)]
+RETURN v.id AS uses, v.ref AS ref, count(DISTINCT r) AS repos, count(DISTINCT j) AS jobs
+ORDER BY repos DESC, uses
 """
 
 # ---------------------------------------------------------------- whole snapshot
@@ -262,6 +337,19 @@ WHERE f.home <> toLower(r.name)
 RETURN fa.name AS inside_action, v.id AS moving, count(DISTINCT j) AS jobs, count(DISTINCT r) AS repos
 ORDER BY repos DESC, jobs DESC, inside_action, moving
 LIMIT $limit
+"""
+
+# One row of HIDDEN_HUBS, asked for directly: how many repositories run one
+# reference through any version of one action, counted the same way.
+HUB = """
+MATCH (j:Job)-[:USES]->+(f:Version)-[:USES]->(v:Version {id: $uses})
+WITH DISTINCT j, f, v
+MATCH (j)-[m:RUNS_MOVING]->(v) WHERE m.depth > 1
+MATCH (f)-[:VERSION_OF]->(fa:Action) WHERE toLower(fa.name) = toLower($action)
+MATCH (j)<-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo)
+WHERE f.home <> toLower(r.name)
+RETURN fa.name AS inside_action, count(DISTINCT j) AS jobs, count(DISTINCT r) AS repos,
+       count(DISTINCT f) AS versions
 """
 
 MOST_TRUSTED = """
