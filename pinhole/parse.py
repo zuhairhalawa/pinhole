@@ -54,9 +54,27 @@ _LineLoader.add_implicit_resolver(
 )
 
 
+def untab(text: str) -> str:
+    """A tab after the first word of a line becomes a space.
+
+    GitHub accepts a tab between words (`if: a\t== b`). PyYAML refuses it outside
+    quotes. The change keeps every line and every column where it was. A tab used
+    to indent a line is left alone: that is an error for GitHub too.
+    web/live/yamlpy.js does the same, so both readers see the same text.
+    """
+    if "\t" not in text:
+        return text
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if "\t" in line:
+            head = len(line) - len(line.lstrip(" \t"))
+            lines[i] = line[:head] + line[head:].replace("\t", " ")
+    return "\n".join(lines)
+
+
 def load_yaml(text: str) -> Any:
     try:
-        return yaml.load(text, Loader=_LineLoader)  # noqa: S506 - subclass of SafeLoader
+        return yaml.load(untab(text), Loader=_LineLoader)  # noqa: S506 - subclass of SafeLoader
     except yaml.YAMLError:
         return None
     except (ValueError, RecursionError):
@@ -112,20 +130,31 @@ def _line_of(mapping: dict, key: str) -> int:
     return mapping.get("__lines__", {}).get(key, mapping.get("__line__", 0))
 
 
-def _expressions(obj: Any, key: str = "") -> Iterator[str]:
-    """Every expression under obj: the inside of ${{ }}, and whole `if:` values."""
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k not in META:
-                yield from _expressions(v, str(k))
-    elif isinstance(obj, list):
-        for v in obj:
-            yield from _expressions(v, key)
-    elif isinstance(obj, str):
-        found = EXPR_RE.findall(obj)
-        yield from found
-        if key == "if" and not found:
-            yield obj
+def _expressions(obj: Any) -> Iterator[str]:
+    """Every expression under obj: the inside of ${{ }}, and whole `if:` values.
+
+    A YAML alias gives the same list or mapping in many places, and a list can
+    even hold itself. Each one is read once, with a work list and no recursion,
+    so a hostile file cannot make this run for ever or overflow the stack.
+    """
+    seen: set[tuple[int, bool]] = set()
+    todo: list[tuple[Any, str]] = [(obj, "")]
+    while todo:
+        cur, key = todo.pop()
+        if isinstance(cur, (dict, list)):
+            mark = (id(cur), isinstance(cur, list) and key == "if")
+            if mark in seen:
+                continue
+            seen.add(mark)
+            if isinstance(cur, dict):
+                todo.extend((v, str(k)) for k, v in cur.items() if k not in META)
+            else:
+                todo.extend((v, key) for v in cur)
+        elif isinstance(cur, str):
+            found = EXPR_RE.findall(cur)
+            yield from found
+            if key == "if" and not found:
+                yield cur
 
 
 def _secrets_in(obj: Any) -> tuple[set[str], bool]:
@@ -141,6 +170,8 @@ def _secrets_in(obj: Any) -> tuple[set[str], bool]:
 
 def _image_use(value: Any, line: int, via: str) -> dict[str, Any] | None:
     """A `container:` or `services:` image. It runs code just like an action does."""
+    if isinstance(value, (list, dict)):
+        return None  # not an image name
     image = str(value or "").strip()
     if not image:
         return None

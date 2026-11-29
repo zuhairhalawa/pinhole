@@ -219,27 +219,13 @@ def _use_target(use: dict[str, Any]) -> str | None:
     return use.get("key")
 
 
-def plan(snapshot: Path, max_repos: int | None = None, derived: dict[str, Any] | None = None
-         ) -> list[tuple[str, list[dict[str, Any]] | dict[str, Any] | None]]:
-    """The full load as a list of (cypher, rows) steps.
+def rows(repos: list[dict[str, Any]], actions: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """The rows of every load statement, from snapshot records.
 
-    build() runs the steps with the native engine. They end with DERIVE, the
-    Cypher that works out the derived links. When `derived` is given (the result
-    of derived_results()), the steps load those results instead. export_web()
-    does that, so the browser (Relate compiled to WebAssembly) only has to load.
+    plan() uses them for a whole snapshot. pinhole/live.py uses them for one
+    repository that is added to a loaded graph, and web/live/rows.js is the same
+    function in JavaScript for the web page.
     """
-    meta = json.loads((snapshot / "meta.json").read_text())
-    repos = _read(snapshot / "repos.jsonl.gz")
-    actions = _read(snapshot / "actions.jsonl.gz")
-    if max_repos:
-        repos = sorted(repos, key=lambda r: (-r.get("stars", 0), r["repo"]))[:max_repos]
-    steps: list[tuple[str, Any]] = [(stmt, None) for stmt in SCHEMA]
-
-    class _Collector:
-        def execute(self, query: str, params: dict[str, Any]) -> None:
-            steps.append((query, params))
-    db = _Collector()
-
     repo_names = {r["repo"] for r in repos}
     repo_rows, wf_rows, job_rows, secret_rows, read_rows, use_rows = [], [], [], {}, [], []
     versions: dict[str, dict[str, Any]] = {}
@@ -319,51 +305,106 @@ def plan(snapshot: Path, max_repos: int | None = None, derived: dict[str, Any] |
         if v["runtime"] != "unknown":
             action_rows[v["name"]]["runtime"] = v["runtime"]
     publishers = sorted({r["publisher"] for r in repo_rows} | {a["publisher"] for a in action_rows.values() if a["publisher"]})
+    by_name = sorted(action_rows.values(), key=lambda a: a["name"])
+    return {
+        "publishers": [{"name": p} for p in publishers],
+        "repos": repo_rows,
+        "workflows": wf_rows,
+        "jobs": job_rows,
+        "secrets": sorted(secret_rows.values(), key=lambda s: s["id"]),
+        "reads": read_rows,
+        "actions": by_name,
+        "hosted": [a for a in by_name if a["repo"] in repo_names],
+        "versions": version_rows,
+        "uses": use_rows,
+        "nested": nested_rows,
+    }
 
+
+LOAD_WORKFLOWS = """
+    UNWIND $rows AS row
+    MATCH (r:Repo {name: row.repo})
+    CREATE (r)-[:HAS_WORKFLOW]->(:Workflow {id: row.id, path: row.path, name: row.name, triggers: row.triggers})
+"""
+LOAD_SECRETS = "UNWIND $rows AS row CREATE (:Secret {id: row.id, name: row.name, repo: row.repo})"
+LOAD_READS = """
+    UNWIND $rows AS row
+    MATCH (j:Job {id: row.job}), (s:Secret {id: row.secret}) CREATE (j)-[:READS]->(s)
+"""
+LOAD_USES = """
+    UNWIND $rows AS row
+    MATCH (j:Job {id: row.src}), (v:Version {id: row.dst})
+    CREATE (j)-[:USES {step: row.step, line: row.line, raw: row.raw}]->(v)
+"""
+LOAD_NESTED = """
+    UNWIND $rows AS row
+    MATCH (a:Version {id: row.src}), (v:Version {id: row.dst})
+    CREATE (a)-[:USES {step: row.step, line: row.line, raw: row.raw}]->(v)
+"""
+
+
+def load_jobs(derived: bool) -> str:
+    return """
+        UNWIND $rows AS row
+        MATCH (w:Workflow {id: row.wf})
+        CREATE (w)-[:HAS_JOB]->(:Job {id: row.id, name: row.name, line: row.line, token: row.token,
+                token_writes: row.token_writes, secret_count: row.secret_count,
+                inherits_secrets: row.inherits_secrets, unresolved: row.unresolved""" + _props(JOB_DERIVED, derived) + """})
+    """
+
+
+def plan(snapshot: Path, max_repos: int | None = None, derived: dict[str, Any] | None = None
+         ) -> list[tuple[str, list[dict[str, Any]] | dict[str, Any] | None]]:
+    """The full load as a list of (cypher, rows) steps.
+
+    build() runs the steps with the native engine. They end with DERIVE, the
+    Cypher that works out the derived links. When `derived` is given (the result
+    of derived_results()), the steps load those results instead. export_web()
+    does that, so the browser (Relate compiled to WebAssembly) only has to load.
+    """
+    meta = json.loads((snapshot / "meta.json").read_text())
+    repos = _read(snapshot / "repos.jsonl.gz")
+    actions = _read(snapshot / "actions.jsonl.gz")
+    if max_repos:
+        repos = sorted(repos, key=lambda r: (-r.get("stars", 0), r["repo"]))[:max_repos]
+    steps: list[tuple[str, Any]] = [(stmt, None) for stmt in SCHEMA]
+
+    class _Collector:
+        def execute(self, query: str, params: dict[str, Any]) -> None:
+            steps.append((query, params))
+    db = _Collector()
+
+    got = rows(repos, actions)
     if derived is not None:
-        for row in job_rows:
+        for row in got["jobs"]:
             row.update(derived["jobs"][row["id"]])
-        for row in repo_rows:
+        for row in got["repos"]:
             row.update(derived["repos"][row["name"]])
 
     db.execute(
         "CREATE (:Snapshot {name: $name, as_of: $as_of, collected_at: $collected_at, source: $source})",
         {k: meta[k] for k in ("name", "as_of", "collected_at", "source")},
     )
-    _load(db, "UNWIND $rows AS row CREATE (:Publisher {name: row.name})", [{"name": p} for p in publishers])
+    _load(db, "UNWIND $rows AS row CREATE (:Publisher {name: row.name})", got["publishers"])
     _load(db, """
         UNWIND $rows AS row
         CREATE (r:Repo {name: row.name, stars: row.stars, commit: row.commit, committed: row.committed""" + _props(REPO_DERIVED, derived is not None) + """})
         WITH r, row MATCH (p:Publisher {name: row.publisher}) CREATE (p)-[:OWNS]->(r)
-    """, repo_rows)
-    _load(db, """
-        UNWIND $rows AS row
-        MATCH (r:Repo {name: row.repo})
-        CREATE (r)-[:HAS_WORKFLOW]->(:Workflow {id: row.id, path: row.path, name: row.name, triggers: row.triggers})
-    """, wf_rows)
-    _load(db, """
-        UNWIND $rows AS row
-        MATCH (w:Workflow {id: row.wf})
-        CREATE (w)-[:HAS_JOB]->(:Job {id: row.id, name: row.name, line: row.line, token: row.token,
-                token_writes: row.token_writes, secret_count: row.secret_count,
-                inherits_secrets: row.inherits_secrets, unresolved: row.unresolved""" + _props(JOB_DERIVED, derived is not None) + """})
-    """, job_rows)
-    _load(db, "UNWIND $rows AS row CREATE (:Secret {id: row.id, name: row.name, repo: row.repo})",
-          sorted(secret_rows.values(), key=lambda s: s["id"]))
-    _load(db, """
-        UNWIND $rows AS row
-        MATCH (j:Job {id: row.job}), (s:Secret {id: row.secret}) CREATE (j)-[:READS]->(s)
-    """, read_rows)
+    """, got["repos"])
+    _load(db, LOAD_WORKFLOWS, got["workflows"])
+    _load(db, load_jobs(derived is not None), got["jobs"])
+    _load(db, LOAD_SECRETS, got["secrets"])
+    _load(db, LOAD_READS, got["reads"])
     _load(db, """
         UNWIND $rows AS row
         CREATE (a:Action {name: row.name, kind: row.kind, runtime: row.runtime})
         WITH a, row WHERE row.publisher IS NOT NULL
         MATCH (p:Publisher {name: row.publisher}) CREATE (a)-[:PUBLISHED_BY]->(p)
-    """, sorted(action_rows.values(), key=lambda a: a["name"]))
+    """, got["actions"])
     _load(db, """
         UNWIND $rows AS row
         MATCH (a:Action {name: row.name}), (r:Repo {name: row.repo}) CREATE (a)-[:HOSTED_IN]->(r)
-    """, [a for a in sorted(action_rows.values(), key=lambda a: a["name"]) if a["repo"] in repo_names])
+    """, got["hosted"])
     _load(db, """
         UNWIND $rows AS row
         MATCH (a:Action {name: row.name})
@@ -371,17 +412,9 @@ def plan(snapshot: Path, max_repos: int | None = None, derived: dict[str, Any] |
                           kind: row.kind, found: row.found, local: row.local, resolved: row.resolved,
                           owner: row.owner, home: row.home, unresolved: row.unresolved})
                -[:VERSION_OF]->(a)
-    """, version_rows)
-    _load(db, """
-        UNWIND $rows AS row
-        MATCH (j:Job {id: row.src}), (v:Version {id: row.dst})
-        CREATE (j)-[:USES {step: row.step, line: row.line, raw: row.raw}]->(v)
-    """, use_rows)
-    _load(db, """
-        UNWIND $rows AS row
-        MATCH (a:Version {id: row.src}), (v:Version {id: row.dst})
-        CREATE (a)-[:USES {step: row.step, line: row.line, raw: row.raw}]->(v)
-    """, nested_rows)
+    """, got["versions"])
+    _load(db, LOAD_USES, got["uses"])
+    _load(db, LOAD_NESTED, got["nested"])
 
     if derived is None:
         steps.extend((stmt, None) for stmt in DERIVE)

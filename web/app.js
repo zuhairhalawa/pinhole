@@ -2,13 +2,17 @@
 // queries.json is generated from pinhole/queries.py, so the page, the CLI and the
 // MCP server run the same query text.
 
+import { repoName } from "./live/github.js";
+
 const $ = (id) => document.getElementById(id);
 const worker = new Worker("worker.js", { type: "module" });
 const pending = new Map();
 let nextId = 1;
 let Q = {};
 const state = { ready: false, snapshot: "", lastRepo: "", lastTag: "", openPath: 0, pendingCypher: "", map: null, lists: {},
-  baked: new Map(), queue: [], share: 0, check: null };
+  baked: new Map(), queue: [], share: 0, check: null,
+  // Reading a repository from GitHub: the statements (data/live.json), what was read in this tab, and how to stop a read.
+  live: null, liveRepos: new Map(), stopRead: null, statusBase: "" };
 const VIEWS = ["repo", "tag", "fix", "cypher"];
 let PREFERRED = ["nodejs/node", "twbs/bootstrap", "a2ui-project/a2ui", "relatedb/relate", "electron/electron"];
 const still = matchMedia("(prefers-reduced-motion: reduce)");
@@ -43,8 +47,9 @@ worker.onmessage = (ev) => {
     if (note) note.textContent = `Relate is loading the graph: ${share}%`;
   } else if (m.type === "ready") {
     state.snapshot = m.snapshot;
-    $("status").textContent = `Relate runs in this tab as WebAssembly: ${num(m.nodes)} nodes, ${num(m.rels)} relationships, ` +
+    state.statusBase = `Relate runs in this tab as WebAssembly: ${num(m.nodes)} nodes, ${num(m.rels)} relationships, ` +
       `loaded in ${(m.ms / 1000).toFixed(1)} s. No server.`;
+    statusNote();
     ready();
   } else if (m.type === "fatal") {
     $("boot").hidden = false;
@@ -65,6 +70,7 @@ function make(node, attrs, kids) {
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
     if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k === "style") node.style.cssText = v;   // not an attribute: the page's content policy forbids inline styles
     else node.setAttribute(k, v === true ? "" : v);
   }
   for (const kid of kids.flat(3)) {
@@ -250,6 +256,7 @@ function showRepo(asked) {
     if (state.lastRepo !== info.repo) state.openPath = 0;
     state.lastRepo = info.repo;
     setInput(info.repo);
+    const lv = state.liveRepos.get(info.repo);
     const p = { repo: info.repo, min_depth: 1 };
     const [scan, fixes, upstream, u1, u2, sum] = await Promise.all([
       query(Q.SCAN, p), query(Q.FIXES, { repo: info.repo }), query(Q.UPSTREAM, { repo: info.repo }),
@@ -264,7 +271,8 @@ function showRepo(asked) {
     const scope = info.own_deep ? " in its workflow files" : "";
 
     let head;
-    if (!info.uses) head = [`${info.repo} names no action or image in its workflow files.`];
+    if (lv && !lv.workflows) head = [`${info.repo} has no workflow files${lv.unreadable ? " that could be read" : ""}.`];
+    else if (!info.uses) head = [`${info.repo} names no action or image in its workflow files.`];
     else if (info.direct_moving === 0 && deep.length) head = [`${info.repo} pins all ${num(info.uses)} references${scope}.`, el("br"),
       `${num(jobs)} of its jobs still ${jobs === 1 ? "runs" : "run"} ${thing} that can move.`];
     else if (info.direct_moving === 0) head = [`${info.repo} pins all ${num(info.uses)} references${scope}.`, el("br"),
@@ -274,9 +282,10 @@ function showRepo(asked) {
 
     const parts = [
       el("div", { class: "headline" }, el("h1", {}, head),
-        el("p", { class: "meta" }, el("span", {}, `commit ${String(info.commit).slice(0, 7)}`), el("br"), el("span", {}, `snapshot ${state.snapshot}`),
+        el("p", { class: "meta" }, el("span", {}, `commit ${String(info.commit).slice(0, 7)}`), el("br"),
+          el("span", { id: "source" }, lv ? `read from GitHub at ${clock(lv.at)}` : `snapshot ${state.snapshot}`),
           scan.baked ? [el("br"), el("span", { id: "loading" }, `Relate is loading the graph: ${state.share}%`)] : null)),
-      unread.length ? el("p", { class: "warn" }, `Incomplete: ${count(unread.length, "reference")} could not be read, so there may be more.`) : null,
+      gaps(unread.length, lv),
     ];
 
     const paths = el("div", { id: "paths" });
@@ -311,13 +320,14 @@ function showRepo(asked) {
     const extra = [];
     let fixBox = null;
     // An action tag has a commit to pin to. An image has none in the files: say how to get its digest.
-    const withCommit = fixes.rows.some((r) => r.pin_to), image = fixes.rows.find((r) => !r.pin_to);
+    const withCommit = fixes.rows.some((r) => r.pin_to), image = fixes.rows.find((r) => !r.pin_to && !isAction(r.now_written));
     if (fixes.rows.length) extra.push(fixBox = more([el("b", {}, count(fixes.rows.length, "line")), " can be fixed in this repository"],
-      el("p", {}, withCommit ? "Pin each action to the commit its tag pointed to in the snapshot. " : null,
+      el("p", {}, withCommit ? (lv ? `Pin each action to the commit shown. For a tag the snapshot already held, it is the commit of ${state.snapshot}: check it before you use it. ` : "Pin each action to the commit its tag pointed to in the snapshot. ") : null,
+        fixes.rows.some((r) => !r.pin_to && isAction(r.now_written)) ? "Where no commit is shown, it was not looked up: open the tag on GitHub to see its commit. " : null,
         image ? ["An image is pinned by digest. Run ", el("code", { class: "cmd" }, `docker buildx imagetools inspect ${bare(image.now_written)}`), " and write ", code(`${split(bare(image.now_written))[0]}@sha256:…`), " with the digest it prints."] : null),
-      table(fixes.rows.slice(0, 80).map((r) => ({ ...r, pin_to: r.pin_to || "its digest" })), withCommit ? ["file", "line", "now_written", "pin_to"] : ["file", "line", "now_written"], ["line"]),
+      table(fixes.rows.slice(0, 80).map((r) => ({ ...r, pin_to: r.pin_to || (isAction(r.now_written) ? "not looked up" : "its digest") })), withCommit ? ["file", "line", "now_written", "pin_to"] : ["file", "line", "now_written"], ["line"]),
       el("p", { class: "row" }, openInCypher("FIXES", { repo: info.repo }))));
-    if (upstream.rows.length) extra.push(more([el("b", {}, count(upstream.rows.length, "line")), " need the maintainer of another repository"],
+    if (upstream.rows.length) extra.push(more([el("b", {}, count(upstream.rows.length, "line")), ` ${upstream.rows.length === 1 ? "needs" : "need"} the maintainer of another repository`],
       el("p", {}, "These lines are in another repository's file. Its maintainer can pin them, or you can pin an image by digest yourself where the action allows it."),
       table(upstream.rows.slice(0, 80), ["inside", "moving", "line", "jobs"], ["line", "jobs"]), el("p", { class: "row" }, openInCypher("UPSTREAM", { repo: info.repo }))));
     if (unread.length) extra.push(more([el("b", {}, count(unread.length, "reference")), " could not be read"], table(unread.slice(0, 40), ["reference", "why"])));
@@ -325,7 +335,7 @@ function showRepo(asked) {
     if (extra.length) parts.push(el("div", { class: `rows${all.length ? " join" : ""}` }, extra));
 
     const s = sum.rows[0], [how, box] = measured(s);
-    parts.push(el("p", { class: "stat" }, el("b", {}, `${num(s.all_own_files_pinned_but_exposed_repos)} of the ${num(s.all_own_files_pinned_repos)}`),
+    parts.push(el("p", { class: "stat" }, lv ? "In the snapshot, " : null, el("b", {}, `${num(s.all_own_files_pinned_but_exposed_repos)} of the ${num(s.all_own_files_pinned_repos)}`),
       " repositories that pin everything in their own files ",
       deep.length ? "have a path like this." : "still run a tag or branch that another repository's file names.",
       " A check of their workflow files alone finds none. ", how), box);
@@ -343,6 +353,11 @@ async function reach(slot, m, alive) {
   else slot.replaceWith(el("small", {}, `No other repository in the snapshot runs this ${word}.`));
 }
 
+// The statistics of the snapshot. They are asked once and kept, so a repository
+// that is read from GitHub later is not counted in them.
+const snapshotNumbers = () => Promise.all([once("summary", () => query(Q.SUMMARY)), once("flat", () => query(Q.FLAT_VS_GRAPH)),
+  once("kind", () => query(Q.EXPOSED_BY_KIND)), once("owner", () => query(Q.EXPOSED_BY_OWNER))]);
+
 // "How this was measured": a link in the sentence, and the numbers behind it right below.
 function measured(s) {
   const how = el("button", { class: "linkbtn", type: "button", "aria-expanded": "false", "aria-controls": "measured" }, "How this was measured");
@@ -352,7 +367,7 @@ function measured(s) {
     how.setAttribute("aria-expanded", String(!box.hidden));
     if (box.hidden || box.dataset.filled) return;
     box.dataset.filled = "1";
-    const [f, k, o] = (await Promise.all([query(Q.FLAT_VS_GRAPH), query(Q.EXPOSED_BY_KIND), query(Q.EXPOSED_BY_OWNER)])).map((r) => r.rows[0]);
+    const [f, k, o] = (await snapshotNumbers()).slice(1).map((r) => r.rows[0]);
     box.replaceChildren(
       el("p", {}, `The snapshot of ${state.snapshot} has ${num(s.repos)} repositories with workflow files. They are the most-starred public repositories on GitHub, each read at one fixed commit. ${pct(s.moving_uses, s.uses)} of the ${num(s.uses)} references in their workflow files name a tag or branch that can move.`),
       el("p", {}, `${num(s.all_own_files_pinned_repos)} repositories pin every reference in their own files. ${num(s.all_own_files_pinned_but_exposed_repos)} of them (${pct(s.all_own_files_pinned_but_exposed_repos, s.all_own_files_pinned_repos)}) still run a moving reference that another repository's file names.`),
@@ -680,7 +695,7 @@ async function setMode(view) {
   const tag = view === "tag", box = $("ask-input");
   $("ask").dataset.mode = tag ? "tag" : "repo";
   box.placeholder = tag ? "owner/action@v4, or an action" : "owner/repo";
-  $("ask-label").textContent = tag ? "A tag, or an action" : "Repository in the snapshot";
+  $("ask-label").textContent = tag ? "A tag, or an action" : "A repository, as owner/name";
   if (view === "fix" || view === "cypher") box.value = "";
   const names = tag
     ? await once("actions", async () => (await query(Q.MOST_TRUSTED, { limit: 400 })).rows.map((r) => r.action))
@@ -691,15 +706,132 @@ async function setMode(view) {
 async function missing(asked, view) {
   setInput(view === "repo" ? asked : bare(asked));
   if (view === "repo") {
-    const tags = (await query(Q.ACTION_TAGS, { action: asked })).rows;
+    const tags = (await query(Q.ACTION_TAGS, { action: asked })).rows, name = repoName(asked);
+    const known = (cls) => (tags.length ? el("p", { class: cls }, "It is known here as an action. ", el("a", { href: link("tag", asked) }, `See who runs its ${count(tags.length, "moving tag")}`), ".") : null);
+    if (name && state.live) return offer(name, known("also"));
+    const action = known("lead");
     return el("div", {}, el("h1", {}, `${asked} is not in this snapshot.`),
-      el("p", { class: "lead" }, `The snapshot holds the most-starred repositories of ${state.snapshot}. To read any repository live, run `, code(`pinhole scan ${asked}`), " on your machine."),
-      tags.length ? el("p", { class: "lead" }, "It is known here as an action. ", el("a", { href: link("tag", asked) }, `See who runs its ${count(tags.length, "moving tag")}`), ".") : null);
+      el("p", { class: "lead" }, name ? [`The snapshot holds the most-starred repositories of ${state.snapshot}. To read any repository live, run `, code(`pinhole scan ${asked}`), " on your machine."]
+        : ["Write a repository as ", code("owner/name"), `. The snapshot holds the most-starred repositories of ${state.snapshot}.`]),
+      action);
   }
   const repo = (await query(Q.REPO, { repo: asked })).rows[0];
   return el("div", {}, el("h1", {}, `No job in this snapshot runs ${bare(asked)}.`),
     el("p", { class: "lead" }, "Write one exact reference, such as ", code("actions/cache@v4"), " or ", code("ghcr.io/ossf/scorecard-action:v2.5.0"), ", or the name of an action."),
     repo ? el("p", { class: "lead" }, "It is a repository in the snapshot. ", el("a", { href: link("repo", repo.repo) }, "Check its workflow files"), ".") : null);
+}
+
+// ------------------------------------------------------------------ read one repository from GitHub
+
+const QUIET_MS = 25000;   // no word from the reader for this long: it is stopped
+const clock = (date) => date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+// "owner/action@v4" is an action or a reusable workflow; "node:18" is an image.
+const isAction = (written) => written.includes("@") && !written.startsWith("docker://") && !written.includes("@sha256:");
+
+function statusNote() {
+  const names = Array.from(state.liveRepos.keys()), last = names.length ? state.liveRepos.get(names[names.length - 1]) : null;
+  $("status").textContent = state.statusBase + (last ? ` Read from GitHub in this tab: ${names.join(", ")}. ${names.length === 1 ? "It is" : "They are"} in the graph until you reload, and not counted in the snapshot statistics.` +
+    ` The last read took ${count(last.calls, "request")} to GitHub's API and ${count(last.files, "file")}${last.remaining == null ? "" : `; ${num(last.remaining)} of the 60 hourly requests are left for this network`}.` : "");
+}
+
+// What is missing from an answer, in one line.
+function gaps(unread, lv) {
+  const said = [];
+  if (unread) said.push(`${count(unread, "reference")} could not be read`);
+  if (lv && lv.unreadable) said.push(`${count(lv.unreadable, "workflow file")} could not be read`);
+  if (lv && lv.notes.skipped_workflows) said.push(`${count(lv.notes.skipped_workflows, "workflow file")} ${lv.notes.skipped_workflows === 1 ? "was" : "were"} left out (only the first 300 are read)`);
+  if (lv && lv.notes.skipped_definitions) said.push(`${count(lv.notes.skipped_definitions, "action")} ${lv.notes.skipped_definitions === 1 ? "was" : "were"} not followed, to keep the number of requests small`);
+  return said.length ? el("p", { class: "warn" }, `Incomplete: ${said.join("; ")}. There may be more.`) : null;
+}
+
+function offer(name, extra) {
+  return el("div", {},
+    el("h1", {}, `${name} is not in this snapshot.`),
+    el("p", { class: "lead" }, `The snapshot holds the most-starred repositories of ${state.snapshot}. Pinhole can read this one from GitHub now, and add it to the graph in this tab.`),
+    el("p", { class: "act" }, el("button", { class: "go", type: "button", id: "read-live", onclick: () => readFromGitHub(name) }, `Read ${name} from GitHub`, arrow())),
+    el("p", { class: "fine" }, "Your browser asks GitHub for this repository's public workflow files. GitHub sees the name and your network address, as on any visit. No key is used, and nothing goes to another server. Without a key, GitHub answers 60 requests an hour for one network. One repository takes 2, sometimes a few more."),
+    extra);
+}
+
+// The reader runs in a worker of its own. It is stopped when it ends, when the
+// visitor stops it, or when it says nothing for too long.
+function liveRead(name, onProgress) {
+  return new Promise((resolve, reject) => {
+    const reader = new Worker("live/reader.js", { type: "module" });
+    let timer = 0;
+    const end = (settle, value) => { clearTimeout(timer); reader.terminate(); state.stopRead = null; settle(value); };
+    const quiet = () => { clearTimeout(timer); timer = setTimeout(() => end(reject, { kind: "slow" }), QUIET_MS); };
+    state.stopRead = () => end(reject, { kind: "stopped" });
+    reader.onerror = (e) => end(reject, { kind: "failed", message: e.message || "The reader could not start." });
+    reader.onmessage = async (ev) => {
+      const m = ev.data;
+      quiet();
+      if (m.type === "progress") onProgress(String(m.text));
+      else if (m.type === "known") {
+        try {
+          const keys = (Array.isArray(m.keys) ? m.keys : []).filter((k) => typeof k === "string");
+          reader.postMessage({ type: "known", id: m.id, keys: (await send(state.live.known, { keys })).rows.map((r) => r.id) });
+        } catch (err) { end(reject, { kind: "failed", message: err.message }); }
+      } else if (m.type === "done") end(resolve, m);
+      else if (m.type === "error") end(reject, m);
+    };
+    quiet();
+    reader.postMessage({ type: "read", repo: name });
+  });
+}
+
+const whenReady = () => (state.ready ? Promise.resolve() : new Promise((resolve) => state.queue.push(resolve)));
+
+function addToGraph(res, readAt) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ type: "add", id, live: state.live, repo: res.repo, actions: res.actions, read_at: readAt });
+  });
+}
+
+async function readFromGitHub(name) {
+  const out = $("view-repo"), ticket = (out.ticket = (out.ticket || 0) + 1);
+  const mine = () => out.ticket === ticket;
+  const step = el("p", { class: "wait", id: "live-step", role: "status" }, state.ready ? "Starting" : "Relate is still loading the graph. The reading starts right after.");
+  if (state.stopRead) state.stopRead();
+  out.classList.remove("busy");
+  out.replaceChildren(el("h1", {}, `Reading ${name} from GitHub`), step,
+    el("p", { class: "act" }, el("button", { class: "linkbtn", type: "button", id: "stop-live", onclick: () => state.stopRead && state.stopRead() }, "Stop")));
+  delete out.dataset.done;
+  try {
+    await whenReady();
+    await snapshotNumbers();
+    if (!mine()) return;
+    const res = await liveRead(name, (text) => { if (mine()) step.textContent = text; });
+    if (!res.repo || !repoName(res.repo.repo) || !Array.isArray(res.repo.workflows) || !Array.isArray(res.actions)) throw { kind: "failed", message: "The reader gave an answer the page does not understand." };
+    if (mine()) step.textContent = "Adding it to the graph in Relate";
+    const at = new Date(), added = await addToGraph(res, at.toISOString());
+    state.liveRepos.set(res.repo.repo, { at, notes: res.notes, workflows: res.repo.workflows.length, unreadable: res.repo.unreadable || 0,
+      calls: res.state.calls, files: res.state.files, remaining: res.state.remaining, ms: added.ms, added: added.rows[0] });
+    for (const k of ["repos", "actions", "try-tags", "try-repos"]) delete state.lists[k];
+    delete $("view-fix").dataset.done;
+    statusNote();
+    if (!mine()) return;
+    const next = link("repo", res.repo.repo);
+    if (location.hash === next) await route(); else location.hash = next;
+  } catch (err) {
+    if (mine()) out.replaceChildren(...liveError(name, err).flat(3).filter(Boolean));
+  }
+}
+
+function liveError(name, err) {
+  const again = el("p", { class: "act" }, el("button", { class: "go", type: "button", id: "read-live", onclick: () => readFromGitHub(name) }, "Try again", arrow()));
+  const local = el("p", { class: "fine" }, "The command line reads any repository with your own GitHub login: ", code(`pinhole scan ${name}`), ". The graph in this tab was not changed.");
+  if (err.kind === "stopped") return [offer(name, null)];
+  if (err.kind === "limit") return [el("h1", {}, "GitHub's hourly limit is used up for this network."),
+    el("p", { class: "lead" }, `Without a key, GitHub answers 60 requests per hour for one network address, for everyone on it together.${err.reset ? ` It starts again at ${clock(new Date(err.reset * 1000))}.` : ""}`), local];
+  if (err.kind === "missing") return [el("h1", {}, `GitHub shows no public repository called ${name}.`),
+    el("p", { class: "lead" }, "Check the spelling. A private repository cannot be read here: the page has no key."), local];
+  if (err.kind === "empty") return [el("h1", {}, `${name} has no commit yet.`), local];
+  if (err.kind === "slow") return [el("h1", {}, "The reading took too long and was stopped."),
+    el("p", { class: "lead" }, `No answer came for ${QUIET_MS / 1000} seconds.`), again, local];
+  return [el("h1", {}, `${name} could not be read.`), el("p", { class: "lead" }, String(err.message || "Something went wrong.")), again, local];
 }
 
 async function examples(view) {
@@ -778,10 +910,12 @@ async function ready() {
 (async () => {
   wire();
   try {
-    const [queries, baked] = await Promise.all([
+    const [queries, baked, live] = await Promise.all([
       fetch("queries.json").then((r) => r.json()),
-      fetch("data/first.json").then((r) => (r.ok ? r.json() : null)).catch(() => null)]);
+      fetch("data/first.json").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("data/live.json").then((r) => (r.ok ? r.json() : null)).catch(() => null)]);
     Q = queries;
+    state.live = live;
     worker.postMessage({ type: "load", url: "data/graph.json.gz" });
     if (baked && Array.isArray(baked.choices)) PREFERRED = baked.choices;
     if (baked && baked.repo) {

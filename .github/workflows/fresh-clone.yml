@@ -18,6 +18,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev,mcp]"
+      - name: Node.js is on the runner, so the tests of the browser code run too
+        run: node --version
       - run: pytest -q
       - name: Query the committed store
         run: pinhole summary
@@ -30,7 +32,7 @@ jobs:
       - name: The page's queries and first screen are what the code and the snapshot give
         run: |
           pinhole export-web
-          git diff --exit-code -- web/queries.json web/data/first.json
+          git diff --exit-code -- web/queries.json web/data/first.json web/data/live.json
       - name: Scan this repository's own workflow, at any depth
         run: pinhole scan --path . --fail-on-moving
         env:

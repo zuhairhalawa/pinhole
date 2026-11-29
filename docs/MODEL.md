@@ -23,7 +23,7 @@ Solid lines are facts read from files. Dotted lines are derived by Cypher when t
 
 | Label | Key | Meaning |
 |---|---|---|
-| `Repo` | `name` | A repository in the snapshot. Properties: `stars`, `commit` (the commit that was read), and the counters `uses_count`, `direct_moving`, `deep_moving`. |
+| `Repo` | `name` | A repository in the snapshot. Properties: `stars`, `commit` (the commit that was read), and the counters `uses_count`, `direct_moving`, `deep_moving`. A repository that the web page read from GitHub also has `live: true`, `read_at` and `unreadable_files`. |
 | `Workflow` | `id` | One file in `.github/workflows`. Properties: `path`, `name`, `triggers`. |
 | `Job` | `id` | One job of a workflow. Properties: `token` (`read`, `write` or `default`), `secret_count`, `privileged`, `unresolved` (images chosen while the job runs). |
 | `Secret` | `id` | The name of a secret that a job reads. Only the name. Secret values are never in public files. |

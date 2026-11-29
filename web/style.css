@@ -69,6 +69,9 @@ main:focus { outline: none; }
 .ctx a { color: var(--ink); }
 .busy { opacity: .45; transition: opacity .12s .12s; }
 .wait, .err { font-size: 19px; }
+.act { margin-top: 24px; }
+.also { margin-top: 26px; font-size: 17px; }
+.fine { margin-top: 18px; max-width: 32em; font-size: 14px; line-height: 1.5; color: var(--mute); text-wrap: pretty; }
 .err b { font-weight: 800; }
 
 .go { display: inline-flex; align-items: center; gap: 12px; background: var(--sign); color: var(--sign-ink); border: 0; border-radius: 0; font: 600 16.5px/1.2 var(--sans); padding: 12px 18px 11px; text-decoration: none; cursor: pointer; }

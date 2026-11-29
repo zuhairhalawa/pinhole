@@ -427,14 +427,17 @@ def cmd_collect(args) -> None:
 
 
 def cmd_export_web(args) -> None:
-    """Write web/data/graph.json.gz and web/queries.json for the browser demo."""
+    """Write web/data/graph.json.gz, web/queries.json and web/data/live.json for the browser demo."""
     from . import build
     snap = SNAPSHOTS / args.snapshot if args.snapshot else latest_snapshot()
     web = ROOT / "web"
     size = build.export_web(snap, web / "data" / "graph.json.gz", args.max_repos)
     named = {k: v.strip() for k, v in vars(Q).items() if k.isupper() and isinstance(v, str)}
     (web / "queries.json").write_text(json.dumps(named, indent=1) + "\n")
-    print(f"wrote web/data/graph.json.gz ({size / 1e6:.1f} MB) and web/queries.json ({len(named)} queries)", file=sys.stderr)
+    from . import live
+    (web / "data" / "live.json").write_text(json.dumps(live.for_web(), indent=1) + "\n")
+    print(f"wrote web/data/graph.json.gz ({size / 1e6:.1f} MB), web/queries.json ({len(named)} queries) "
+          "and web/data/live.json", file=sys.stderr)
 
 
 def cmd_query(args) -> None:

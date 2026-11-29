@@ -9,6 +9,7 @@ cd "$tmp/pinhole"
 "${PYTHON:-python3}" -m venv .venv
 .venv/bin/python --version
 .venv/bin/pip install -q -e ".[dev,mcp]"
+if command -v node >/dev/null; then echo "Node.js $(node --version): the browser code is tested too"; else echo "Node.js not found: the tests of the browser code are skipped"; fi
 .venv/bin/pytest -q
 .venv/bin/pinhole summary
 .venv/bin/pinhole backtest
@@ -24,7 +25,7 @@ echo "rebuilt store gives the same numbers"
 # The page's queries and first screen must be what the code and the snapshot give.
 # (The gzip file is not compared byte by byte: zlib versions differ.)
 .venv/bin/pinhole export-web
-git diff --exit-code -- web/queries.json web/data/first.json
+git diff --exit-code -- web/queries.json web/data/first.json web/data/live.json
 git checkout -q -- web/data/graph.json.gz
 echo "page data matches the code"
 left=$(git status --porcelain)

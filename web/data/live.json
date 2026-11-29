@@ -1,0 +1,61 @@
+{
+ "known": "UNWIND $keys AS key MATCH (v:Version {id: key}) RETURN v.id AS id",
+ "exists": "MATCH (r:Repo) WHERE toLower(r.name) = toLower($repo) RETURN r.name AS name",
+ "load": [
+  {
+   "rows": "publishers",
+   "cypher": "UNWIND $rows AS row MERGE (:Publisher {name: row.name})"
+  },
+  {
+   "rows": "repos",
+   "cypher": "UNWIND $rows AS row CREATE (r:Repo {name: row.name, stars: row.stars, commit: row.commit, committed: row.committed, live: true, read_at: row.read_at, unreadable_files: row.unreadable_files}) WITH r, row MATCH (p:Publisher {name: row.publisher}) CREATE (p)-[:OWNS]->(r)"
+  },
+  {
+   "rows": "workflows",
+   "cypher": "UNWIND $rows AS row MATCH (r:Repo {name: row.repo}) CREATE (r)-[:HAS_WORKFLOW]->(:Workflow {id: row.id, path: row.path, name: row.name, triggers: row.triggers})"
+  },
+  {
+   "rows": "jobs",
+   "cypher": "UNWIND $rows AS row MATCH (w:Workflow {id: row.wf}) CREATE (w)-[:HAS_JOB]->(:Job {id: row.id, name: row.name, line: row.line, token: row.token, token_writes: row.token_writes, secret_count: row.secret_count, inherits_secrets: row.inherits_secrets, unresolved: row.unresolved})"
+  },
+  {
+   "rows": "secrets",
+   "cypher": "UNWIND $rows AS row CREATE (:Secret {id: row.id, name: row.name, repo: row.repo})"
+  },
+  {
+   "rows": "reads",
+   "cypher": "UNWIND $rows AS row MATCH (j:Job {id: row.job}), (s:Secret {id: row.secret}) CREATE (j)-[:READS]->(s)"
+  },
+  {
+   "rows": "actions",
+   "cypher": "UNWIND $rows AS row MERGE (a:Action {name: row.name}) ON CREATE SET a.kind = row.kind, a.runtime = row.runtime WITH a, row WHERE row.publisher IS NOT NULL MATCH (p:Publisher {name: row.publisher}) MERGE (a)-[:PUBLISHED_BY]->(p)"
+  },
+  {
+   "rows": "versions",
+   "cypher": "UNWIND $rows AS row MERGE (v:Version {id: row.id}) ON CREATE SET v.name = row.name, v.ref = row.ref, v.pinned = row.pinned, v.runtime = row.runtime, v.kind = row.kind, v.found = row.found, v.local = row.local, v.resolved = row.resolved, v.owner = row.owner, v.home = row.home, v.unresolved = row.unresolved WITH v, row MATCH (a:Action {name: row.name}) MERGE (v)-[:VERSION_OF]->(a)"
+  },
+  {
+   "rows": "repo",
+   "cypher": "MATCH (r:Repo {name: $repo}), (v:Version {home: toLower($repo)})-[:VERSION_OF]->(a:Action) WITH DISTINCT r, a MERGE (a)-[:HOSTED_IN]->(r)"
+  },
+  {
+   "rows": "uses",
+   "cypher": "UNWIND $rows AS row MATCH (j:Job {id: row.src}), (v:Version {id: row.dst}) CREATE (j)-[:USES {step: row.step, line: row.line, raw: row.raw}]->(v)"
+  },
+  {
+   "rows": "nested",
+   "cypher": "UNWIND $rows AS row MATCH (a:Version {id: row.src}), (v:Version {id: row.dst}) CREATE (a)-[:USES {step: row.step, line: row.line, raw: row.raw}]->(v)"
+  }
+ ],
+ "derive": [
+  "MATCH (repo:Repo {name: $repo})-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)-[:USES]->(v:Version {pinned: false}) MERGE (j)-[r:RUNS_MOVING]->(v) SET r.depth = 1",
+  "MATCH (repo:Repo {name: $repo})-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job) MATCH p = (j)-[:USES]->(:Version)-[:USES]->+(m:Version {pinned: false}) WITH j, m, min(length(p)) AS depth MERGE (j)-[r:RUNS_MOVING]->(m) ON CREATE SET r.depth = depth",
+  "MATCH (repo:Repo {name: $repo})-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)-[r:RUNS_MOVING]->() SET r.in_own_files = false, r.in_other_files = false",
+  "MATCH (repo:Repo {name: $repo})-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)-[:USES]->(m:Version {pinned: false}) WITH DISTINCT j, m MATCH (j)-[r:RUNS_MOVING]->(m) SET r.in_own_files = true",
+  "MATCH (repo:Repo {name: $repo})-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job)-[:USES]->+(f:Version)-[:USES]->(m:Version {pinned: false}) WITH j, m, collect(DISTINCT f.home = toLower(repo.name)) AS own MATCH (j)-[r:RUNS_MOVING]->(m) SET r.in_own_files = r.in_own_files OR true IN own, r.in_other_files = false IN own",
+  "MATCH (repo:Repo {name: $repo})-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job) SET j.privileged = (j.secret_count > 0 OR j.inherits_secrets OR j.token = 'write')",
+  "MATCH (a:Action)<-[:VERSION_OF]-(:Version)<-[:RUNS_MOVING]-(j:Job {privileged: true}) <-[:HAS_JOB]-(:Workflow)<-[:HAS_WORKFLOW]-(r:Repo {name: $repo})<-[:HOSTED_IN]-(b:Action) WHERE a <> b AND NOT (a)-[:HOSTED_IN]->(r) AND EXISTS { (b)<-[:VERSION_OF]-(:Version {local: false}) } WITH a, b, count(DISTINCT j) AS jobs MERGE (a)-[c:CAN_REACH]->(b) SET c.jobs = jobs",
+  "MATCH (repo:Repo {name: $repo})-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job) SET j.uses_count = COUNT { (j)-[:USES]->() }, j.direct_moving = COUNT { (j)-[:USES]->(:Version {pinned: false}) }, j.own_deep = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 AND r.in_own_files }, j.other_deep = COUNT { (j)-[r:RUNS_MOVING]->() WHERE r.depth > 1 AND NOT r.in_own_files }",
+  "MATCH (r:Repo {name: $repo}) OPTIONAL MATCH (r)-[:HAS_WORKFLOW]->(:Workflow)-[:HAS_JOB]->(j:Job) WITH r, sum(j.uses_count) AS uses, sum(j.direct_moving) AS direct, sum(j.own_deep) AS own, sum(j.other_deep) AS other SET r.uses_count = uses, r.direct_moving = direct, r.own_deep = own, r.other_deep = other, r.deep_moving = own + other"
+ ]
+}

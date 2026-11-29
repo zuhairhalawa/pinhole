@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<!-- The page may load its own files, and may ask two GitHub hosts for public files. Nothing else. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://api.github.com https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <title>Pinhole: the moving code behind pinned GitHub Actions</title>
 <meta name="description" content="You pinned every action. Your workflow can still run code that someone else can change. Pinhole shows the path, with Relate running in this browser tab.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 26'%3E%3Ccircle cx='13' cy='13' r='9.5' fill='%23fff' stroke='%23141414' stroke-width='5'/%3E%3Ccircle cx='13' cy='13' r='2.8' fill='%23e0531f'/%3E%3C/svg%3E">
@@ -19,7 +22,7 @@
     Pinhole
   </a>
   <form class="search" id="ask" role="search">
-    <label class="sr" for="ask-input" id="ask-label">Repository in the snapshot</label>
+    <label class="sr" for="ask-input" id="ask-label">A repository, as owner/name</label>
     <input id="ask-input" list="ask-list" placeholder="owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false">
     <datalist id="ask-list"></datalist>
     <button type="submit">Check</button>
@@ -65,7 +68,8 @@
 <footer class="foot">
   <p class="note">Data: public workflow files of the most-starred GitHub repositories, each read at one fixed commit.
   A moving reference is a fact about a file, not a flaw report. Built on
-  <a href="https://github.com/relatedb/relate">Relate</a>. Nothing you type is sent to a server.</p>
+  <a href="https://github.com/relatedb/relate">Relate</a>. Nothing you type is sent to a server. One exception, and only when you press
+  its button: to read a repository that is not in the snapshot, your browser asks GitHub for that repository's public files.</p>
 </footer>
 <script type="module" src="app.js"></script>
 </body>
