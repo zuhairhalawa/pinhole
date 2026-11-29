@@ -13,8 +13,8 @@ from pathlib import Path
 import pytest
 
 from pinhole import parse
-from tests.test_hostile_yaml import alias_bomb
-from tests.test_parse import WORKFLOW
+from test_hostile_yaml import alias_bomb
+from test_parse import WORKFLOW
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node")

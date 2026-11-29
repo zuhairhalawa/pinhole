@@ -7,7 +7,7 @@ import pytest
 import relate
 
 from pinhole import build, cli, live, queries as Q
-from tests.test_graph import SHA, action, job, use
+from test_graph import SHA, action, job, use
 
 META = {"name": "fixture", "as_of": "now", "collected_at": "2026-01-01T00:00:00Z", "source": "test"}
 
