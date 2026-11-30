@@ -6,6 +6,8 @@ Pinhole puts the workflows of 2,291 popular repositories into a [Relate](https:/
 
 It also reads any other public repository: with one command, or in the browser demo with one button and no key. The new repository joins the same graph.
 
+**[Try the live demo](https://zuhairhalawa.github.io/pinhole/)**: Relate runs in your browser tab. The first answer is there at once; the whole graph is ready after about 11 seconds.
+
 ![The browser demo. A line with three stops: the job "analysis" in nodejs/node, the action ossf/scorecard-action pinned to a commit, and the image tag v2.5.0, which can move](docs/img/repository.jpg)
 
 | Result (snapshot of 27 November 2026) | |
@@ -20,7 +22,7 @@ It also reads any other public repository: with one command, or in the browser d
 ## For judges: first result in about a minute
 
 ```bash
-git clone <this repository> pinhole && cd pinhole
+git clone https://github.com/zuhairhalawa/pinhole.git && cd pinhole
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/pinhole summary     # headline numbers, from the committed Relate store
 .venv/bin/pinhole backtest    # replays the March 2025 incident, ends with PASS
@@ -129,6 +131,8 @@ ON CREATE SET r.depth = depth
 Add `--json` before the command for machine-readable output.
 
 ## Browser demo
+
+Online: <https://zuhairhalawa.github.io/pinhole/>. Or on your machine:
 
 ```bash
 cd web && python3 -m http.server 8000
