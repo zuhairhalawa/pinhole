@@ -18,11 +18,12 @@ git clone https://github.com/zuhairhalawa/pinhole.git && cd pinhole
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev,mcp]"
 .venv/bin/pytest -q                       # all tests; the tests of the browser code need Node.js and are skipped without it
 .venv/bin/pytest -q --cov                 # the same, with coverage of the pinhole package
+.venv/bin/ruff check .                    # undefined, unused and redefined names (Pyflakes rules)
 sh scripts/fresh_clone_test.sh            # clone, install, test, query, rebuild the store and compare the numbers
 .venv/bin/pinhole scan --path . --fail-on-moving    # this repository's own workflows (needs GITHUB_TOKEN or a logged-in gh)
 ```
 
-Python 3.10 or newer. CI runs the tests, the rebuild comparison and the scan of this repository on every push and
+Python 3.10 or newer. CI runs Ruff, the tests, the rebuild comparison and the scan of this repository on every push and
 pull request ([`.github/workflows/fresh-clone.yml`](.github/workflows/fresh-clone.yml)).
 
 ## What a change must keep true

@@ -9,7 +9,6 @@ The fixture is invented for the test. It is not part of the shipped data.
 """
 import gzip
 import json
-from pathlib import Path
 
 import pytest
 import relate

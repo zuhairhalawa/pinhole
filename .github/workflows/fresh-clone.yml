@@ -22,6 +22,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev,mcp]"
+      - name: Look for simple mistakes (Pyflakes rules, through Ruff)
+        run: ruff check --output-format github .
       - name: Node.js is on the runner, so the tests of the browser code run too
         run: node --version
       - name: The tests, with line and branch coverage of the pinhole package printed below them
