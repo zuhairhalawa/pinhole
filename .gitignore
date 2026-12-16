@@ -8,3 +8,7 @@ data/cache/
 .DS_Store
 node_modules/
 **/.cypherlite.writer
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml

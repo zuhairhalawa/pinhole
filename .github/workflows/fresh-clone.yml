@@ -12,15 +12,22 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing in this job pushes; the scan below reads GitHub with GITHUB_TOKEN from the environment.
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev,mcp]"
+      - name: Look for simple mistakes (Pyflakes rules, through Ruff)
+        run: ruff check --output-format github .
       - name: Node.js is on the runner, so the tests of the browser code run too
         run: node --version
-      - run: pytest -q
+      - name: The tests, with line and branch coverage of the pinhole package printed below them
+        run: pytest -q --cov --cov-report=term
       - name: Query the committed store
         run: pinhole summary
       - name: Rebuild the store from the snapshot and compare the numbers
