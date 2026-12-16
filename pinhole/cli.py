@@ -64,10 +64,34 @@ def short(ref_id: str) -> str:
     return ref_id
 
 
+NOT_IN_THIS_COPY = (
+    "This command reads the snapshot that is kept in Pinhole's repository, and this copy of Pinhole was installed\n"
+    "without it. Clone https://github.com/zuhairhalawa/pinhole and run the command there, or pass --store with a\n"
+    "store you built. `pinhole scan --path FOLDER` and `pinhole scan OWNER/REPO` need no snapshot."
+)
+
+
 def open_store(path: Path):
     if not path.exists():
+        if path == DEFAULT_STORE and not SNAPSHOTS.is_dir():
+            sys.exit(NOT_IN_THIS_COPY)
         sys.exit(f"Store not found: {path}\nRun `pinhole build` first.")
     return relate.connect(str(path), read_only=True)
+
+
+def snapshot_dir(name: str | None = None) -> Path:
+    """The folder of one snapshot, or of the newest one. Stops with a clear message if there is none."""
+    if not SNAPSHOTS.is_dir():
+        sys.exit(NOT_IN_THIS_COPY)
+    if name:
+        snap = SNAPSHOTS / name
+        if not snap.is_dir():
+            sys.exit(f"Snapshot not found: {snap}")
+        return snap
+    found = sorted(p for p in SNAPSHOTS.iterdir() if p.is_dir())
+    if not found:
+        sys.exit(f"No snapshot in {SNAPSHOTS}. Take one with `pinhole collect --name YYYY-MM-DD`.")
+    return found[-1]
 
 
 def emit(args, data: Any, text: str) -> None:
@@ -369,13 +393,9 @@ def cmd_hubs(args) -> None:
     emit(args, d, text)
 
 
-def latest_snapshot() -> Path:
-    return sorted(p for p in SNAPSHOTS.iterdir() if p.is_dir())[-1]
-
-
 def cmd_backtest(args) -> None:
     from . import backtest, build
-    snap = SNAPSHOTS / "2025-03-10"
+    snap = snapshot_dir("2025-03-10")
     store = Path(tempfile.mkdtemp(prefix="pinhole-")) / "2025-03-10.rl"
     build.build(snap, store, quiet=True)
     db = relate.connect(str(store), read_only=True)
@@ -416,8 +436,7 @@ def cmd_backtest(args) -> None:
 
 def cmd_build(args) -> None:
     from . import build
-    snap = SNAPSHOTS / args.snapshot if args.snapshot else latest_snapshot()
-    build.build(snap, args.store)
+    build.build(snapshot_dir(args.snapshot), args.store)
 
 
 def cmd_collect(args) -> None:
@@ -429,7 +448,7 @@ def cmd_collect(args) -> None:
 def cmd_export_web(args) -> None:
     """Write web/data/graph.json.gz, web/queries.json and web/data/live.json for the browser demo."""
     from . import build
-    snap = SNAPSHOTS / args.snapshot if args.snapshot else latest_snapshot()
+    snap = snapshot_dir(args.snapshot)
     web = ROOT / "web"
     size = build.export_web(snap, web / "data" / "graph.json.gz", args.max_repos)
     named = {k: v.strip() for k, v in vars(Q).items() if k.isupper() and isinstance(v, str)}

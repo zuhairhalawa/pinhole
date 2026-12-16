@@ -1,0 +1,25 @@
+# Dependabot version updates. Security updates are a repository setting and are not configured here.
+version: 2
+updates:
+  # The pinned commit of every action in .github/workflows, with its version comment.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # pyproject.toml, and the hash-pinned build tool in .github/requirements/.
+  # A proposal to raise relate-db past the store format is caught by tests/test_committed_store.py.
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /.github/requirements
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
