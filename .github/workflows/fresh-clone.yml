@@ -20,7 +20,8 @@ jobs:
       - run: pip install -e ".[dev,mcp]"
       - name: Node.js is on the runner, so the tests of the browser code run too
         run: node --version
-      - run: pytest -q
+      - name: The tests, with line and branch coverage of the pinhole package printed below them
+        run: pytest -q --cov --cov-report=term
       - name: Query the committed store
         run: pinhole summary
       - name: Rebuild the store from the snapshot and compare the numbers
