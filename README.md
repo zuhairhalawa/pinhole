@@ -19,7 +19,7 @@ It also reads any other public repository: with one command, or in the browser d
 | Backtest: the March 2025 `tj-actions` attack chain, from files dated before the attack | **Found**, all three links, `pinhole backtest` |
 | Spot check: random deeper paths confirmed line by line against GitHub | 400 of 400 |
 
-## For judges: first result in about a minute
+## Quick start: first result in about a minute
 
 ```bash
 git clone https://github.com/zuhairhalawa/pinhole.git && cd pinhole
@@ -30,7 +30,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/pinhole tag ghcr.io/ossf/scorecard-action:v2.5.0   # who else runs that image tag
 ```
 
-No API key, no token, no server, no Docker. `pinhole scan nodejs/node` should show this:
+No API key, no token, no server, no Docker. Python 3.10 or newer. Pinhole is not on PyPI: the name `pinhole` there belongs to another project, so install it from a clone as above. `pinhole scan nodejs/node` should show this:
 
 ```text
 nodejs/node at commit 7ed1ca0
@@ -260,13 +260,14 @@ Rebuild the store offline with `pinhole build` (about 11 seconds on our Mac).
 ## Notes on building with Relate 1.3.0
 
 - Opening a directory store read-only needs both `.cypherlite.lock` marker files (in the store and in `wal/`). We ignored them in git at first, and the clean-clone test failed. They are committed now.
+- `relate-db` 1.5.0 (1 December 2026) renamed those markers to `.relate.lock` and refuses to open a store with the old names read-only, so a fresh install that resolved a newer `relate-db` could not run `pinhole summary`. The dependency is `relate-db>=1.3.0,<1.5` until the committed store is rebuilt in the new format ([docs/RELEASING.md](docs/RELEASING.md)), and `tests/test_committed_store.py` opens the committed store.
 - On an earlier, smaller graph, a correlated `EXISTS {}` with a variable-length pattern, run once per relationship, took 19.6 s of a 24 s load. One traversal followed by `WITH DISTINCT` gave the same numbers, and the whole build then took 7 to 8 s.
 - In the WebAssembly build, the same derive statements are fast when they start from one repository: for a repository with 78 workflow files, loading its rows and deriving its links took about 0.3 s in the tab.
 - In the WebAssembly build, one `MERGE` statement that created 58,365 relationships took about 6.2 s. On our earlier graph the same statement created 43,155 in about 1 s. So the browser now loads the derived relationships as data, in batches of 2,000. In Node this cut the load from about 27 s to 13 s, and we checked that the graph is identical.
 
 ## Built with
 
-- [Relate](https://github.com/relatedb/relate) 1.3.0: `relate-db` (Python) and `@relate/relate-wasm` (copied unchanged into `web/vendor/`, Apache-2.0)
+- [Relate](https://github.com/relatedb/relate) 1.3.0: `relate-db` (Python; 1.3 or 1.4 at run time) and `@relate/relate-wasm` (copied unchanged into `web/vendor/`, Apache-2.0)
 - Python 3.10+, [PyYAML](https://pyyaml.org/), the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk), pytest
 - GitHub REST and GraphQL APIs (public data)
 - Plain HTML, CSS and JavaScript. No framework and no build step.
@@ -275,6 +276,13 @@ Rebuild the store offline with `pinhole build` (about 11 seconds on our Mac).
 - The typefaces [Overpass and Overpass Mono](https://github.com/RedHatOfficial/Overpass) (SIL Open Font License 1.1), served from `web/fonts/`
 
 Tested on macOS (Apple silicon) with Python 3.15 and 3.12, from a clean clone (`sh scripts/fresh_clone_test.sh`). The browser code was tested with Node.js 24 and in Chrome.
+
+## Contributing, security and citing
+
+- Changes and their versions: [CHANGELOG.md](CHANGELOG.md). Release steps: [docs/RELEASING.md](docs/RELEASING.md).
+- How to propose a change and how it is tested: [CONTRIBUTING.md](CONTRIBUTING.md). Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- A suspected vulnerability in Pinhole itself: report it privately, as described in [SECURITY.md](SECURITY.md). A moving reference that Pinhole finds in someone else's repository is not one.
+- To cite Pinhole or its measurement: [CITATION.cff](CITATION.cff), and name the snapshot date.
 
 ## License
 
