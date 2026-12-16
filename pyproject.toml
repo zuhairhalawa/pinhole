@@ -1,7 +1,7 @@
 [project]
-# The name `pinhole` on PyPI belongs to another project, so this package cannot be uploaded under it.
-# Choose the distribution name before the first upload (see docs/RELEASING.md); the command stays `pinhole`.
-name = "pinhole"
+# The distribution name. `pinhole` on PyPI belongs to another project; the command stays `pinhole`
+# (docs/RELEASING.md, "The package on PyPI").
+name = "pinhole-actions"
 version = "0.1.0"
 description = "Finds the code a GitHub Actions workflow still runs from a moving tag, at any depth. Built on Relate."
 readme = "README.md"

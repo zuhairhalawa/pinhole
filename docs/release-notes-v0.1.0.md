@@ -19,8 +19,10 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 Python 3.10 or newer. `scan --path`, and `scan` on a repository outside the snapshot, read public files from GitHub
 and need `GITHUB_TOKEN` or a logged-in `gh`. The browser demo is at <https://zuhairhalawa.github.io/pinhole/>.
 
-There is no package on PyPI yet. The name `pinhole` there belongs to another project; see
-[docs/RELEASING.md](https://github.com/zuhairhalawa/pinhole/blob/v0.1.0/docs/RELEASING.md).
+The package on PyPI will be called `pinhole-actions` (the name `pinhole` there belongs to another project); the
+command stays `pinhole`. Until it is published, install from the clone as above. An installed package holds the code,
+not the snapshot: `scan --path` and `scan OWNER/REPO` work from it, and the commands that read the snapshot say that
+they need the clone. See [docs/RELEASING.md](https://github.com/zuhairhalawa/pinhole/blob/v0.1.0/docs/RELEASING.md).
 
 ## The measurement in this version
 

@@ -3,11 +3,13 @@ name: publish
 # Builds the sdist and the wheel. When a GitHub release is published, uploads them to PyPI with trusted
 # publishing (OIDC): no token and no password exist anywhere, in this file or in the repository settings.
 #
-# It cannot upload anything until the owner has done two things outside this file (docs/RELEASING.md):
-#   1. chosen a distribution name and written it as `name` in pyproject.toml. The name `pinhole` on PyPI
-#      belongs to another project; while it is still the name here, the build job stops before the upload.
-#   2. registered this repository, this file name (publish.yml) and the environment `pypi` as a trusted
-#      publisher for that name on pypi.org. Without that, PyPI refuses the upload.
+# The distribution is `pinhole-actions` (pyproject.toml); `pinhole` on PyPI belongs to another project, and the
+# build job stops before the upload if the name is ever set back to it. Nothing can be uploaded until the owner
+# has done two things outside this file (docs/RELEASING.md, "The package on PyPI"):
+#   1. added a pending trusted publisher on pypi.org for the project `pinhole-actions`: owner `zuhairhalawa`,
+#      repository `pinhole`, workflow `publish.yml`, environment `pypi`. Without it, PyPI refuses the upload.
+#   2. created the environment `pypi` in this repository with himself as required reviewer, so that every
+#      upload waits for his approval.
 #
 # "Run workflow" (workflow_dispatch) only builds and keeps the files as an artifact. It never uploads.
 # Every action is pinned to a commit. `pinhole scan --path .` reports pypa/gh-action-pypi-publish as

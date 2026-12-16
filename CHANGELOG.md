@@ -34,18 +34,18 @@ of the `v0.1.0` tag. Snapshot: 27 November 2026. Longer notes: [docs/release-not
 
 ### Added
 
-- Package metadata for a distribution, and a publishing workflow that uses PyPI trusted publishing. Nothing is
-  published yet: the name `pinhole` on PyPI belongs to another project, and the distribution name is not chosen
-  ([docs/RELEASING.md](docs/RELEASING.md)).
+- Package metadata for the distribution `pinhole-actions` (the name `pinhole` on PyPI belongs to another project;
+  the command stays `pinhole`), and a publishing workflow that uses PyPI trusted publishing. Nothing is published
+  until the one-time setup in [docs/RELEASING.md](docs/RELEASING.md) is done.
 - `CONTRIBUTING.md` with the testing policy, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CITATION.cff`, a CodeQL workflow
   (Python, the browser code and the workflow files), Dependabot configuration, and line and branch coverage in the CI
   test step.
 
 ### Changed
 
-- The workflow checkouts keep no Git credentials, and the fresh-clone job has a time limit.
+- The fresh-clone checkout keeps no Git credentials, and the job has a time limit.
 - The README's first section is now "Quick start", says that there is no PyPI package yet, and links the new policy
-  files; the notes on Relate explain the `relate-db` limit.
+  files; the notes on Relate explain the `relate-db` limit. Its links are absolute, so that they also work on PyPI.
 
 ### Known limits
 
