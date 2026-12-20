@@ -284,6 +284,12 @@ Tested on macOS (Apple silicon) with Python 3.15 and 3.12, from a clean clone (`
 - A suspected vulnerability in Pinhole itself: report it privately, as described in [SECURITY.md](https://github.com/zuhairhalawa/pinhole/blob/main/SECURITY.md). A moving reference that Pinhole finds in someone else's repository is not one.
 - To cite Pinhole or its measurement: [CITATION.cff](https://github.com/zuhairhalawa/pinhole/blob/main/CITATION.cff), and name the snapshot date.
 
+## Related
+
+The workflows in the [Docs CI Kit](https://ko-fi.com/s/7df0997877?utm_source=pinhole&utm_medium=github&utm_campaign=kits-launch) (paid) pin
+their actions to full commit SHAs and their container images to digests. The kit includes a Dependabot
+configuration for the action pins and a guide to updating the image digests.
+
 ## License
 
 MIT. The files in `web/vendor/relate/` are Apache-2.0. The files in `web/vendor/yaml/` are under the ISC license (`web/vendor/yaml/LICENSE`). The fonts in `web/fonts/` are under the SIL Open Font License 1.1 (`web/fonts/OFL.txt`).
